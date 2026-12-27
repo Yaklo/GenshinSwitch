@@ -1,5 +1,5 @@
 use crate::{
-    branch::Branch, engine, feed, install::Install, net::Http, paths, plan, platform,
+    branch::Branch, cache, engine, feed, install::Install, net::Http, paths, plan, platform,
     progress::Progress, sdk, sophon, transaction,
 };
 use anyhow::{Context, Result, ensure};
@@ -66,6 +66,27 @@ async fn home(state: State<'_, Desktop>) -> Reply<String> {
         .filter(|s| Path::new(s).is_dir())
         .or_else(|| platform::discover().map(|p| p.to_string_lossy().into_owned()))
         .unwrap_or_default())
+}
+
+#[tauri::command]
+async fn cache_info(state: State<'_, Desktop>) -> Reply<cache::Info> {
+    let cache = state.http.cache().clone();
+    tauri::async_runtime::spawn_blocking(move || cache.info())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(message)
+}
+
+#[tauri::command]
+async fn clear_cache(app: AppHandle, state: State<'_, Desktop>) -> Reply<cache::Info> {
+    let task = state.begin(app).map_err(message)?;
+    task.progress.seal().map_err(message)?;
+    state.preview.lock().unwrap().take();
+    let cache = state.http.cache().clone();
+    tauri::async_runtime::spawn_blocking(move || cache.clear())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(message)
 }
 
 #[tauri::command]
@@ -290,7 +311,7 @@ pub fn run() {
             let profile = profile_dir(app)?;
             let webview = profile.join("webview");
             app.manage(Desktop {
-                http: Http::new()?,
+                http: Http::new()?.with_cache(cache::Cache::new(profile.join("cache-v1"))),
                 profile,
                 active: Mutex::default(),
                 preview: Mutex::default(),
@@ -308,7 +329,19 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            home, pick, inspect, release, feed, open_link, launch, preview, apply, recover, cancel
+            home,
+            cache_info,
+            clear_cache,
+            pick,
+            inspect,
+            release,
+            feed,
+            open_link,
+            launch,
+            preview,
+            apply,
+            recover,
+            cancel
         ])
         .run(tauri::generate_context!())
         .expect("GenshinSwitch 启动失败");

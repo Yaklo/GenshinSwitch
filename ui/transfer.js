@@ -75,6 +75,7 @@ function confirm(data) {
     $("to").textContent = branches[plan.target];
     $("tag").textContent = "v" + plan.version;
     $("download").textContent = bytes(plan.download);
+    $("cached").textContent = bytes(plan.cached ?? 0);
     $("required").textContent = bytes(plan.required);
     $("available").textContent = bytes(plan.available);
     $("changes").textContent = "安装或替换 " + plan.install + " 个游戏资源文件，迁移 " + plan.move_count + " 个，移除 " + plan.remove + " 个。";

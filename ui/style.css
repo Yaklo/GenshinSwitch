@@ -305,6 +305,13 @@ dialog .ghost:hover:enabled { background: #ffffff12; }
     min-width: 0;
 }
 .pathField input::placeholder { color: #c1c7d599; }
+#cache { border-top: var(--hairline); margin-top: 24px; padding-top: 15px; }
+.cacheRow { display: flex; align-items: center; gap: 13px; min-height: 32px; }
+#cacheUsage, #cachePath { color: var(--muted); font-size: 13px; }
+#cachePath { margin-top: 3px; max-height: 48px; overflow: auto; }
+#clearCache { margin-left: auto; padding: 5px 10px; border-radius: 7px; color: var(--gold); }
+#clearCache:hover:enabled { background: #ffffff12; }
+#clearPrompt .actions { margin-top: 14px; }
 .warning { color: #ffda9e; }
 #gamePath { font-size: 13px; margin-top: 5px; max-height: 64px; overflow: auto; }
 #targets { display: grid; gap: 9px; margin-top: 18px; }
@@ -328,11 +335,18 @@ dialog .ghost:hover:enabled { background: #ffffff12; }
 .route { font-size: 17px; }
 .route svg, .route b:last-of-type { color: var(--gold); }
 .route span { margin-left: auto; color: var(--muted); font-size: 14px; }
-dl { margin: 0; display: grid; grid-template-columns: repeat(3, 1fr); border-bottom: var(--hairline); }
+dl { margin: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; border-bottom: var(--hairline); }
 dt, #counter, #tip { font-size: 13px; color: var(--muted); }
-dd { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+dd { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+#download { color: var(--gold); }
 #notes { padding-left: 18px; margin-top: 7px; }
 #notes:empty { display: none; }
+@media (max-height: 680px) {
+    #review .route { margin-top: 12px; }
+    #review .route, #review dl { padding-block: 9px; }
+    #review p, #review ul { margin-top: 9px; font-size: 13px; }
+    #review .actions { margin-top: 16px; }
+}
 .meter { margin: 28px 0 10px; }
 #counter { font-variant-numeric: tabular-nums; }
 progress { width: 100%; height: 8px; display: block; border: 0; }

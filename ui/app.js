@@ -1,4 +1,4 @@
-import { $, branches, displayPath, invoke, notify, requiresRecovery } from "./common.js";
+import { $, branches, bytes, displayPath, invoke, notify, requiresRecovery } from "./common.js";
 import { refreshFeed } from "./feed.js";
 import { requestRecovery, selectTarget, setupTransfer } from "./transfer.js";
 import { setupWindow } from "./window.js";
@@ -6,6 +6,7 @@ import { setupWindow } from "./window.js";
 let current = null;
 let directory = "";
 let revision = 0;
+let cacheRevision = 0;
 let pending = false;
 const locationDialog = $("location");
 
@@ -14,7 +15,7 @@ function lock(value) {
     for (const id of ["directory", "locate", "launch", "switchGame", "restore", "refresh"]) {
         $(id).disabled = value;
     }
-    for (const control of locationDialog.querySelectorAll("input, button")) {
+    for (const control of locationDialog.querySelectorAll("input, button:not(header *)")) {
         control.disabled = value;
     }
 }
@@ -83,10 +84,48 @@ async function detect(path, fromForm = false) {
     refresh(installation, error);
 }
 
+async function loadCache(clear = false) {
+    const request = ++cacheRevision;
+    $("clearPrompt").hidden = $("clearCache").hidden = $("cacheError").hidden = true;
+    $("cacheUsage").textContent = clear ? "正在清空…" : "正在读取…";
+    if (clear) lock(true);
+    else $("cachePath").textContent = "";
+    try {
+        const info = await invoke(clear ? "clear_cache" : "cache_info");
+        if (request !== cacheRevision) return;
+        $("cachePath").textContent = displayPath(info.path);
+        $("cacheUsage").textContent = info.enabled
+            ? "已用 " + bytes(info.used) + " / " + bytes(info.limit)
+            : "未启用";
+        $("clearCache").hidden = !info.enabled || !info.files;
+    } catch (error) {
+        if (request !== cacheRevision) return;
+        $("cacheUsage").textContent = clear ? "清空失败" : "无法读取";
+        $("cacheError").textContent = String(error);
+        $("cacheError").hidden = false;
+        $("clearCache").hidden = !clear;
+    } finally {
+        if (clear) lock(false);
+    }
+}
+
+$("clearCache").onclick = () => {
+    $("clearCache").hidden = $("cacheError").hidden = true;
+    $("clearPrompt").hidden = false;
+    $("keepCache").focus();
+};
+$("keepCache").onclick = () => {
+    $("clearPrompt").hidden = true;
+    $("clearCache").hidden = false;
+    $("clearCache").focus();
+};
+$("confirmClear").onclick = () => loadCache(true);
+
 function edit() {
     $("path").value = displayPath(directory);
     $("pathError").hidden = true;
     $("pathRestore").hidden = true;
+    loadCache();
     locationDialog.showModal();
     $("path").focus();
 }
@@ -101,6 +140,10 @@ $("path").oninput = () => {
 locationDialog.querySelector(".close").onclick = () => locationDialog.close();
 locationDialog.oncancel = event => {
     if (pending) event.preventDefault();
+    else if (!$("clearPrompt").hidden) {
+        event.preventDefault();
+        $("keepCache").click();
+    }
 };
 $("browse").onclick = async () => {
     lock(true);
