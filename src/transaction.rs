@@ -54,6 +54,78 @@ impl Hash {
     }
 }
 
+/// A rename on the same volume preserves these fields. Compare only with
+/// the original local file, regardless of its official size or contents.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct FileIdentity {
+    volume: u64,
+    file_id: u64,
+    size: u64,
+    #[cfg(windows)]
+    modified: u64,
+    #[cfg(unix)]
+    modified: (i64, i64),
+}
+
+impl FileIdentity {
+    #[cfg(windows)]
+    fn capture(path: &Path) -> Result<Self> {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+            },
+        };
+        let file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+            .with_context(|| format!("无法读取迁移文件属性 {}", path.display()))?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file owns the handle for the duration of the call and
+        // info is writable storage for exactly one BY_HANDLE_FILE_INFORMATION.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+        ensure!(
+            info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0)
+                == 0,
+            "迁移对象不是普通文件 {}",
+            path.display()
+        );
+        let combine = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+        let time = info.ftLastWriteTime;
+        Ok(Self {
+            volume: u64::from(info.dwVolumeSerialNumber),
+            file_id: combine(info.nFileIndexHigh, info.nFileIndexLow),
+            size: combine(info.nFileSizeHigh, info.nFileSizeLow),
+            modified: combine(time.dwHighDateTime, time.dwLowDateTime),
+        })
+    }
+
+    #[cfg(unix)]
+    fn capture(path: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path)?;
+        ensure!(meta.is_file(), "迁移对象不是普通文件 {}", path.display());
+        Ok(Self {
+            volume: meta.dev(),
+            file_id: meta.ino(),
+            size: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+        })
+    }
+}
+
+/// Keep pre-migration journals readable without inventing an identity
+/// from whichever file happens to be present at recovery time.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum MoveCheck {
+    Local { identity: FileIdentity },
+    Legacy { hash: Hash },
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum Edit {
     Put {
@@ -70,11 +142,39 @@ pub enum Edit {
     Move {
         from: String,
         to: String,
-        hash: Hash,
+        #[serde(flatten)]
+        check: MoveCheck,
     },
 }
 
 impl Edit {
+    pub fn relocate(from: String, to: String, source: &Path) -> Result<Self> {
+        Ok(Self::Move {
+            from,
+            to,
+            check: MoveCheck::Local {
+                identity: FileIdentity::capture(source)?,
+            },
+        })
+    }
+
+    pub fn check_move(&self, path: &Path) -> Result<()> {
+        let Self::Move { check, .. } = self else {
+            bail!("此操作不属于路径迁移");
+        };
+        match check {
+            MoveCheck::Local { identity } => {
+                ensure!(
+                    FileIdentity::capture(path)? == *identity,
+                    "迁移文件已变化 {}",
+                    path.display()
+                );
+                Ok(())
+            }
+            MoveCheck::Legacy { hash } => hash.verify(path, None),
+        }
+    }
+
     pub fn path(&self) -> &str {
         match self {
             Self::Put { path, .. } | Self::Retire { path } | Self::Quarantine { path } => path,
@@ -109,6 +209,10 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn rename(from: &Path, to: &Path) -> Result<()> {
+    rename_checked(from, to, || Ok(()))
+}
+
+fn rename_checked(from: &Path, to: &Path, check: impl Fn() -> Result<()>) -> Result<()> {
     ensure!(
         paths::regular(from)?.is_some() && paths::regular(to)?.is_none(),
         "文件状态已改变，未覆盖 {}",
@@ -131,6 +235,9 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
         use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
         let mut delays = [30, 70, 150, 250, 500].into_iter();
         loop {
+            // A competing writer could have replaced the file while a
+            // previous attempt waited on a sharing violation.
+            check()?;
             let result = unsafe {
                 MoveFileExW(
                     PCWSTR(from16.as_ptr()),
@@ -156,7 +263,10 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
         }
     }
     #[cfg(not(windows))]
-    fs::rename(from, to)?;
+    {
+        check()?;
+        fs::rename(from, to)?;
+    }
     Ok(())
 }
 
@@ -275,8 +385,7 @@ impl Transaction {
         let live = paths::safe(&self.root, path)?;
         if let Edit::Move { from, .. } = edit {
             let source = paths::safe(&self.root, from)?;
-            ensure!(source.is_file(), "迁移源不是文件 {from}");
-            return rename(&source, &live);
+            return rename_checked(&source, &live, || edit.check_move(&source));
         }
         if matches!(
             edit,
@@ -296,20 +405,20 @@ impl Transaction {
     fn undo(&self, edit: &Edit) -> Result<()> {
         let name = edit.path();
         let live = paths::safe(&self.root, name)?;
-        if let Edit::Move { from, hash, .. } = edit {
+        if let Edit::Move { from, .. } = edit {
             let old = paths::safe(&self.root, from)?;
             if old.try_exists()? {
                 // The target could have been created by another program
                 // before the move. Never displace it if our source is intact.
                 ensure!(old.is_file(), "原迁移路径被占用 {from}");
-                return hash
-                    .verify(&old, None)
+                return edit
+                    .check_move(&old)
                     .context("原迁移文件已变化，已保留现场");
             }
             ensure!(live.is_file(), "无法恢复迁移文件 {name}");
-            hash.verify(&live, None)
-                .context("迁移文件已变化，已保留现场")?;
-            return rename(&live, &old);
+            return rename_checked(&live, &old, || {
+                edit.check_move(&live).context("迁移文件已变化，已保留现场")
+            });
         }
         let backup = self.storage(edit)?;
         let has_original = backup.try_exists()?;
@@ -485,11 +594,7 @@ mod tests {
             fs::write(root.join("delete"), b"keep")?;
             let tx = Transaction::create(root)?;
             let edits = vec![
-                Edit::Move {
-                    from: "old".into(),
-                    to: "new".into(),
-                    hash: Hash::of(b"move"),
-                },
+                move_edit(root)?,
                 Edit::Put {
                     path: "added".into(),
                     replace: false,
@@ -545,12 +650,95 @@ mod tests {
         Ok(())
     }
 
-    fn move_edit() -> Edit {
-        Edit::Move {
-            from: "old".into(),
-            to: "new".into(),
-            hash: Hash::of(b"move"),
+    fn move_edit(root: &Path) -> Result<Edit> {
+        Edit::relocate("old".into(), "new".into(), &root.join("old"))
+    }
+
+    #[test]
+    fn relocation_preserves_local_bytes_and_records_only_identity() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("old"), b"local state")?;
+        let tx = Transaction::create(root)?;
+        let edit = move_edit(root)?;
+        let encoded = serde_json::to_value(&edit)?;
+        assert!(encoded["Move"]["identity"].is_object());
+        assert!(encoded["Move"].get("hash").is_none());
+        let decoded: Edit = serde_json::from_value(encoded)?;
+        decoded.check_move(&root.join("old"))?;
+        tx.commit(std::slice::from_ref(&edit), &Progress::default(), || {
+            decoded.check_move(&root.join("new"))
+        })?;
+        assert!(!root.join("old").exists());
+        assert_eq!(fs::read(root.join("new"))?, b"local state");
+        assert!(Edit::relocate("old".into(), "new".into(), root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn equally_sized_replacement_with_same_timestamp_is_not_our_file() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        let old = root.join("old");
+        fs::write(&old, b"copy")?;
+        let edit = move_edit(root)?;
+        let time = old.metadata()?.modified()?;
+        // Keep the original alive so its ID cannot have been recycled.
+        fs::rename(&old, root.join("other"))?;
+        fs::write(&old, b"copy")?;
+        File::options().write(true).open(&old)?.set_modified(time)?;
+        assert_eq!(time, old.metadata()?.modified()?);
+        let tx = Transaction::create(root)?;
+        assert!(tx.step(&edit).is_err());
+        assert!(!root.join("new").exists());
+        assert!(edit.check_move(&root.join("other")).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn timestamp_change_blocks_rollback_of_moved_file() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        let tx = Transaction::create(root)?;
+        fs::write(root.join("old"), b"same")?;
+        let edit = move_edit(root)?;
+        tx.journal(std::slice::from_ref(&edit))?;
+        tx.step(&edit)?;
+        let new = root.join("new");
+        let changed = new.metadata()?.modified()? - std::time::Duration::from_secs(60);
+        File::options()
+            .write(true)
+            .open(&new)?
+            .set_modified(changed)?;
+        assert!(recover(root, &Progress::default()).is_err());
+        assert!(pending(root)? && new.is_file() && !root.join("old").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_move_journal_still_uses_content_for_recovery() -> Result<()> {
+        for modified in [false, true] {
+            let dir = tempdir()?;
+            let root = dir.path();
+            let tx = Transaction::create(root)?;
+            let old_format = serde_json::json!([{"Move":{
+                "from":"old", "to":"new", "hash":{"size":3,"md5":"900150983cd24fb0d6963f7d28e17f72"}
+            }}]);
+            write_new(
+                &tx.active.join("intent.json"),
+                &serde_json::to_vec(&old_format)?,
+            )?;
+            fs::write(root.join("new"), if modified { b"xyz" } else { b"abc" })?;
+            let result = recover(root, &Progress::default());
+            if modified {
+                assert!(result.is_err() && pending(root)?);
+                assert_eq!(fs::read(root.join("new"))?, b"xyz");
+            } else {
+                result?;
+                assert_eq!(fs::read(root.join("old"))?, b"abc");
+            }
         }
+        Ok(())
     }
 
     #[test]
@@ -561,7 +749,7 @@ mod tests {
         fs::write(root.join("old"), b"move")?;
         fs::write(tx.stage.join("added"), b"add")?;
         let edits = [
-            move_edit(),
+            move_edit(root)?,
             Edit::Put {
                 path: "added".into(),
                 replace: false,
@@ -586,13 +774,13 @@ mod tests {
             let root = dir.path();
             let tx = Transaction::create(root)?;
             fs::write(root.join("old"), b"move")?;
-            let edit = move_edit();
+            let edit = move_edit(root)?;
             tx.journal(std::slice::from_ref(&edit))?;
             tx.step(&edit)?;
-            fs::write(root.join(conflict), b"edit")?;
+            fs::write(root.join(conflict), b"changed")?;
             assert!(recover(root, &Progress::default()).is_err());
             assert!(pending(root)?);
-            assert_eq!(fs::read(root.join(conflict))?, b"edit");
+            assert_eq!(fs::read(root.join(conflict))?, b"changed");
             assert!(root.join("new").exists());
         }
         Ok(())

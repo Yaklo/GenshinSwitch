@@ -1,4 +1,5 @@
 use crate::{
+    cache::Cache,
     install::Install,
     net::Http,
     paths,
@@ -9,24 +10,39 @@ use crate::{
     transaction::{self, Edit, Hash, Transaction},
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::{fs, path::Path, time::Duration};
+use std::{fs, time::Duration};
 
-fn verify_files(
-    root: &Path,
-    manifests: &[sophon::Manifest],
-    p: &Progress,
-    stage: &'static str,
-) -> Result<()> {
+fn verify_sources(plan: &Plan, cache: &Cache, p: &Progress) -> Result<()> {
+    let root = &plan.game.path;
     p.begin(
-        stage,
-        "逐个文件计算校验值",
-        plan::assets(manifests).map(|f| f.size).sum(),
+        "检查迁移路径",
+        "仅读取文件属性",
+        plan.summary.move_count as u64,
+        "files",
+    );
+    for edit in &plan.edits {
+        p.check()?;
+        if let Edit::Move { from, to, .. } = edit {
+            p.detail(from);
+            edit.check_move(&paths::safe(root, from)?)?;
+            ensure!(
+                !paths::safe(root, to)?.try_exists()?,
+                "迁移目标已被占用 {to}"
+            );
+            p.advance(1);
+        }
+    }
+    p.begin(
+        "校验原分支差异文件",
+        "核对将被替换或移除的文件",
+        plan.originals.values().map(|f| f.size).sum(),
         "bytes",
     );
-    for a in plan::assets(manifests) {
+    for a in plan.originals.values() {
         p.check()?;
         p.detail(&a.path);
-        plan::hash(a).verify(&paths::safe(root, &a.path)?, Some(p))?;
+        a.verify_original(cache, &paths::safe(root, &a.path)?, p)
+            .with_context(|| format!("无法校验原分支差异文件 {}", a.path))?;
     }
     Ok(())
 }
@@ -37,10 +53,6 @@ fn recheck(plan: &Plan) -> Result<()> {
     ensure!(
         Install::read(root)? == plan.game,
         "本机配置已变化，请重新检测"
-    );
-    ensure!(
-        sdk::installed(root, plan.game.branch)? == plan.old_sdk,
-        "本机渠道组件已变化，请重新检测"
     );
     Ok(())
 }
@@ -73,12 +85,15 @@ async fn execute(http: &Http, mut plan: Plan, p: &Progress) -> Result<String> {
         platform::available(&root)? >= plan.summary.required,
         "磁盘可用空间不足"
     );
-    verify_files(&root, &plan.source, p, "校验原客户端").context("原客户端校验未完成")?;
+    let http = http
+        .clone()
+        .with_cache(http.cache().reserving(plan.summary.required));
+    verify_sources(&plan, http.cache(), p)?;
     p.check()?;
     let _guard = transaction::write_lock(&root)?;
     recheck(&plan)?;
     let tx = Transaction::create(&root).context("无法创建切换工作区，请检查写入权限")?;
-    let prepared = prepare(http, &mut plan, &tx, p).await;
+    let prepared = prepare(&http, &mut plan, &tx, p).await;
     let sdk_files = match prepared {
         Ok(files) => files,
         Err(err) => {
@@ -90,11 +105,12 @@ async fn execute(http: &Http, mut plan: Plan, p: &Progress) -> Result<String> {
     };
     let warning = tx.commit(&plan.edits, p, || verify_target(&plan, &tx, &sdk_files, p))?;
     let mut result = format!(
-        "已切换至{} v{}。{} 个游戏资源文件和 {} 个渠道文件已校验。",
+        "已切换至{} v{}。已校验 {} 个新增或替换的游戏文件、{} 个目标渠道文件，迁移 {} 个共用文件。",
         plan.summary.target.name(),
         plan.game.version,
-        plan::assets(&plan.target).count(),
-        sdk_files.len()
+        plan.summary.install,
+        sdk_files.len(),
+        plan.summary.move_count
     );
     if let Some(w) = warning {
         result.push_str(&w);
@@ -110,9 +126,9 @@ async fn prepare(
 ) -> Result<Vec<sdk::Entry>> {
     let root = &plan.game.path;
     p.begin(
-        "下载并校验官方资源",
-        "正在准备文件",
-        plan.summary.download,
+        "准备并校验差异文件",
+        "复用本地缓存，下载缺少的分片",
+        plan.summary.download + plan.summary.cached,
         "bytes",
     );
     for &(i, j) in &plan.downloads {
@@ -146,6 +162,10 @@ async fn prepare(
     }
     p.check()?;
     recheck(plan)?;
+    ensure!(
+        sdk::installed(root, plan.game.branch)? == plan.old_sdk,
+        "本机渠道组件已变化，请重新检测"
+    );
     let updated = plan.game.for_target(branch);
     tx.config(&plan.game.config, &updated)?;
     plan.edits.push(Edit::Put {
@@ -172,12 +192,40 @@ fn verify_target(
             && installed.voices == plan.game.voices,
         "切换后的客户端标识或语音包不符"
     );
-    verify_files(root, &plan.target, p, "复验目标客户端")?;
+    p.begin(
+        "复验转服文件",
+        "核对分支标识、差异文件与迁移路径",
+        plan.edits.len() as u64,
+        "files",
+    );
+    // The domestic clients may share their executable. It is still an
+    // identity check even when no game assets needed replacement.
+    let exe = installed.branch.exe();
+    if !plan
+        .edits
+        .iter()
+        .any(|e| e.path().eq_ignore_ascii_case(exe))
+    {
+        let asset = plan::assets(&plan.target)
+            .find(|a| a.path.eq_ignore_ascii_case(exe))
+            .context("目标清单缺少客户端程序")?;
+        plan::hash(asset).verify(&paths::safe(root, exe)?, None)?;
+    }
     ensure!(
         sdk::installed(root, installed.branch)? == expected,
         "渠道组件复验失败"
     );
     for edit in &plan.edits {
+        p.detail(edit.path());
+        match edit {
+            Edit::Move { to, .. } => edit.check_move(&paths::safe(root, to)?)?,
+            Edit::Put { path, hash, .. }
+                if !expected.iter().any(|f| f.path.eq_ignore_ascii_case(path)) =>
+            {
+                hash.verify(&paths::safe(root, path)?, None)?;
+            }
+            _ => {}
+        }
         if let Edit::Move { from: path, .. } | Edit::Retire { path } | Edit::Quarantine { path } =
             edit
         {
@@ -193,8 +241,9 @@ fn verify_target(
         }
         | Edit::Retire { path } = edit
         {
-            let original = plan::assets(&plan.source)
-                .find(|f| f.path.eq_ignore_ascii_case(path))
+            let original = plan
+                .originals
+                .get(&path.to_lowercase())
                 .map(plan::hash)
                 .or_else(|| {
                     plan.old_sdk
@@ -211,6 +260,7 @@ fn verify_target(
                 .verify(&tx.parked(path)?, None)
                 .context("提交期间原文件发生变化")?;
         }
+        p.advance(1);
     }
     Ok(())
 }
@@ -223,6 +273,7 @@ mod tests {
         plan::compare,
         sophon::{Asset, Manifest},
     };
+    use std::path::Path;
     use tempfile::TempDir;
 
     fn sample(branch: Branch) -> Vec<Manifest> {
@@ -287,6 +338,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn common_resources_do_not_trigger_integrity_checks_or_repairs() -> Result<()> {
+        let tmp = example()?;
+        let root = tmp.path();
+        // These two common files are absent from disk. The third has
+        // different bytes from both official manifests before the preview.
+        let manifest = |branch: Branch| {
+            let mut manifests = sample(branch);
+            manifests[0]
+                .files
+                .push(Asset::fixture("missing.bin", b"shared"));
+            manifests[0].files.push(Asset::fixture(
+                &format!("{}/missing", branch.data()),
+                b"shared",
+            ));
+            manifests
+        };
+        fs::write(
+            root.join("YuanShen_Data/shared"),
+            b"different local contents",
+        )?;
+        let plan = compare(
+            Install::read(root)?,
+            Branch::Os,
+            manifest(Branch::Cn),
+            manifest(Branch::Os),
+            sdk::Package::default(),
+            &Progress::default(),
+        )?;
+        assert_eq!(plan.summary.move_count, 1);
+        assert_eq!(plan.originals.len(), 3);
+        assert_eq!(plan.downloads.len(), 3);
+        execute(&Http::new()?, plan, &Progress::default()).await?;
+        assert!(!root.join("missing.bin").exists());
+        assert!(!root.join("GenshinImpact_Data/missing").exists());
+        assert_eq!(
+            fs::read(root.join("GenshinImpact_Data/shared"))?,
+            b"different local contents"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changed_or_retired_originals_are_still_protected() -> Result<()> {
+        for path in ["pkg_version", "YuanShen_Data/different"] {
+            let tmp = example()?;
+            let root = tmp.path();
+            let plan = make_plan(root, Branch::Os, sdk::Package::default())?;
+            fs::write(root.join(path), b"xx")?;
+            assert!(
+                execute(&Http::new()?, plan, &Progress::default())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(Install::read(root)?.branch, Branch::Cn);
+            assert_eq!(fs::read(root.join(path))?, b"xx");
+            assert!(!root.join(paths::WORK).exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn stale_cancelled_and_corrupt_plans_do_not_commit() -> Result<()> {
         let tmp = example()?;
         let dir = tmp.path();
@@ -296,7 +408,7 @@ mod tests {
         p.cancel()?;
         assert!(execute(&http, make()?, &p).await.is_err());
         let stale = make()?;
-        fs::write(dir.join("YuanShen_Data/shared"), b"evil")?;
+        fs::write(dir.join("YuanShen_Data/shared"), b"changed")?;
         assert!(execute(&http, stale, &Progress::default()).await.is_err());
         assert!(!dir.join(paths::WORK).exists());
         fs::write(dir.join("YuanShen_Data/shared"), b"same")?;
@@ -334,10 +446,24 @@ mod tests {
     #[ignore = "official Bilibili package, synthetic game directory only"]
     async fn live_bili_round_trip() -> Result<()> {
         let tmp = example()?;
-        let http = Http::new()?;
-        for branch in [Branch::Bili, Branch::Cn] {
+        let cache = tempfile::tempdir()?;
+        for (idx, branch) in [Branch::Bili, Branch::Cn, Branch::Bili]
+            .into_iter()
+            .enumerate()
+        {
+            let http = Http::new()?.with_cache(Cache::new(cache.path().into()));
             let package = sdk::fetch(&http, branch).await?;
-            let plan = make_plan(tmp.path(), branch, package)?;
+            let mut plan = make_plan(tmp.path(), branch, package)?;
+            plan.estimate_cache(http.cache(), &Progress::default())?;
+            if idx == 2 {
+                assert!(plan.summary.cached > 0 && plan.summary.download == 0);
+                eprintln!(
+                    "Bili SDK reused {} bytes after reopening the cache",
+                    plan.summary.cached
+                );
+            } else {
+                assert_eq!(plan.summary.cached, 0);
+            }
             execute(&http, plan, &Progress::default()).await?;
             assert_eq!(Install::read(tmp.path())?.branch, branch);
             assert_eq!(

@@ -2,6 +2,7 @@
 //! never a writable file list or a download URL.
 use crate::{
     branch::Branch,
+    cache::Cache,
     install::Install,
     net::Http,
     paths, platform,
@@ -29,6 +30,7 @@ pub struct Summary {
     pub move_count: usize,
     pub remove: usize,
     pub download: u64,
+    pub cached: u64,
     pub required: u64,
     pub available: u64,
     pub notes: Vec<String>,
@@ -38,7 +40,8 @@ pub struct Plan {
     pub summary: Summary,
     pub created: Instant,
     pub game: Install,
-    pub source: Vec<Manifest>,
+    /// Only official game files being replaced or retired, keyed by normalized path.
+    pub originals: HashMap<String, Asset>,
     pub target: Vec<Manifest>,
     pub sdk: sdk::Package,
     pub edits: Vec<Edit>,
@@ -98,8 +101,11 @@ pub async fn preview(http: &Http, root: &Path, target: Branch, p: &Progress) -> 
         sdk::fetch(http, target)
     )?;
     let progress = p.clone();
-    let plan = tokio::task::spawn_blocking(move || {
-        compare(game, target, source, dest, package, &progress)
+    let cache = http.cache().clone();
+    let plan = tokio::task::spawn_blocking(move || -> Result<Plan> {
+        let mut plan = compare(game, target, source, dest, package, &progress)?;
+        plan.estimate_cache(&cache, &progress)?;
+        Ok(plan)
     })
     .await??;
     if plan.game.branch == Branch::Bili {
@@ -111,6 +117,27 @@ pub async fn preview(http: &Http, root: &Path, target: Branch, p: &Progress) -> 
     }
     p.check()?;
     Ok(plan)
+}
+
+impl Plan {
+    /// Count the wire bytes saved by verified hits. No target payload is
+    /// downloaded until the user confirms, and staging rechecks every hit.
+    pub fn estimate_cache(&mut self, cache: &Cache, p: &Progress) -> Result<()> {
+        p.check()?;
+        let total = self.summary.download + self.summary.cached;
+        p.begin("检查转服缓存", "核对渠道包和差异分片", total, "bytes");
+        let mut cached = self.sdk.cached_bytes(cache);
+        p.advance(self.sdk.download_size);
+        for &(i, j) in &self.downloads {
+            let asset = &self.target[i].files[j];
+            p.detail(&asset.path);
+            cached += asset.cached_bytes(cache, p)?;
+            p.advance(asset.download_size());
+        }
+        self.summary.download = total.checked_sub(cached).context("缓存估算异常")?;
+        self.summary.cached = cached;
+        Ok(())
+    }
 }
 
 fn key(path: &str) -> String {
@@ -137,30 +164,12 @@ pub(crate) fn compare(
     hash(exe)
         .verify(&paths::safe(root, &exe.path)?, Some(p))
         .context("本地程序不匹配，请用官方启动器修复")?;
-    p.begin(
-        "检查本地资源",
-        "核对文件大小与路径",
-        src.len() as u64,
-        "files",
-    );
-    for asset in assets(&source) {
-        p.check()?;
-        p.detail(&asset.path);
-        let file = paths::safe(root, &asset.path)?;
-        let meta = file
-            .metadata()
-            .with_context(|| format!("缺少 {}，请用官方启动器修复", asset.path))?;
-        ensure!(
-            meta.is_file() && meta.len() == asset.size,
-            "{} 与官方大小不符，请用官方启动器检查资源",
-            asset.path
-        );
-        p.advance(1);
-    }
+    p.begin("比较官方清单", "识别转服差异和路径迁移", 0, "none");
 
     let mut edits = vec![];
     let mut downloads = vec![];
     let mut moved = HashSet::new();
+    let mut originals = HashSet::new();
     let mut targets = HashSet::new();
     let mut download = package.download_size;
     // Same-volume renames require no second copy of unchanged game data.
@@ -176,6 +185,12 @@ pub(crate) fn compare(
                 if prev.size == a.size && prev.md5 == a.md5 {
                     continue;
                 }
+                ensure!(
+                    paths::safe(root, &a.path)?.is_file(),
+                    "缺少待替换的转服文件 {}",
+                    a.path
+                );
+                originals.insert(id);
             } else {
                 let file = paths::safe(root, &a.path)?;
                 ensure!(
@@ -188,12 +203,13 @@ pub(crate) fn compare(
                     && prev.size == a.size
                     && prev.md5 == a.md5
                 {
-                    ensure!(moved.insert(key(&prev.path)), "重复迁移 {}", prev.path);
-                    edits.push(Edit::Move {
-                        from: prev.path.clone(),
-                        to: a.path.clone(),
-                        hash: hash(a),
-                    });
+                    // A missing common resource is left to the official
+                    // repair tool. Existing ones only need a same-volume rename.
+                    let path = paths::safe(root, &prev.path)?;
+                    if path.try_exists()? {
+                        ensure!(moved.insert(key(&prev.path)), "重复迁移 {}", prev.path);
+                        edits.push(Edit::relocate(prev.path.clone(), a.path.clone(), &path)?);
+                    }
                     continue;
                 }
             }
@@ -220,6 +236,7 @@ pub(crate) fn compare(
         .chain(old_sdk.iter().map(|f| &f.path))
         .chain(&package.deprecated)
     {
+        p.check()?;
         let id = key(path);
         if targets.contains(&id) || moved.contains(&id) || retired.contains(&id) {
             continue;
@@ -227,7 +244,11 @@ pub(crate) fn compare(
         let file = paths::safe(root, path)?;
         if file.try_exists()? {
             ensure!(file.is_file(), "不是普通文件 {path}");
-            let owned = src.contains_key(&id) || old_sdk.iter().any(|f| key(&f.path) == id);
+            let game_file = src.contains_key(&id);
+            if game_file {
+                originals.insert(id.clone());
+            }
+            let owned = game_file || old_sdk.iter().any(|f| key(&f.path) == id);
             retired.insert(id);
             edits.push(if owned {
                 Edit::Retire { path: path.clone() }
@@ -236,8 +257,7 @@ pub(crate) fn compare(
             });
         }
     }
-    let mut notes =
-        vec!["确认后将完整校验游戏，耗时取决于磁盘速度。请保持游戏和官方启动器关闭。".into()];
+    let mut notes = vec!["仅校验转服涉及的文件。共用文件改路径时不读取内容。".into()];
     if !game.voices.is_empty() {
         notes.push(format!(
             "已包含 {} 个语音包，内容相同的文件将在本机复用。",
@@ -245,7 +265,7 @@ pub(crate) fn compare(
         ));
     }
     if target == Branch::Bili {
-        notes.push("下载量包含官方 B 服 SDK，渠道组件单独安装。".into());
+        notes.push("将单独安装官方 B 服 SDK，已缓存的渠道包可复用。".into());
     }
     if game.branch == Branch::Bili {
         notes.push("将移除已登记并通过校验的原 B 服渠道组件。".into());
@@ -271,6 +291,7 @@ pub(crate) fn compare(
         available: platform::available(root)?,
         required,
         download,
+        cached: 0,
         notes,
     };
     p.check()?;
@@ -278,7 +299,14 @@ pub(crate) fn compare(
         summary,
         game,
         created: Instant::now(),
-        source,
+        originals: source
+            .into_iter()
+            .flat_map(|m| m.files)
+            .filter_map(|a| {
+                let id = key(&a.path);
+                originals.contains(&id).then_some((id, a))
+            })
+            .collect(),
         target: dest,
         sdk: package,
         edits,
@@ -298,29 +326,37 @@ mod tests {
         };
         let root = Path::new(&path);
         let local = Install::read(root)?;
-        let http = Http::new()?;
+        let tmp = tempfile::tempdir()?;
+        let http = Http::new()?.with_cache(Cache::new(tmp.path().into()));
         for target in [Branch::Cn, Branch::Bili, Branch::Os] {
             if target != local.branch {
-                let plan = preview(&http, root, target, &Progress::default()).await?;
+                let progress = Progress::default();
+                let plan = preview(&http, root, target, &progress).await?;
                 // Verify originals that would be replaced or retired, without
                 // creating a transaction or touching the user's game files.
-                for original in assets(&plan.source) {
-                    if plan.edits.iter().any(|e| {
-                        matches!(e, Edit::Put { replace: true, .. } | Edit::Retire { .. })
-                            && e.path().eq_ignore_ascii_case(&original.path)
-                    }) {
-                        hash(original).verify(&paths::safe(root, &original.path)?, None)?;
-                    }
+                for original in plan.originals.values() {
+                    original.verify_original(
+                        http.cache(),
+                        &paths::safe(root, &original.path)?,
+                        &progress,
+                    )?;
+                }
+                let reopened = Cache::new(tmp.path().into());
+                let mut reusable = 0;
+                for original in plan.originals.values() {
+                    reusable += original.cached_bytes(&reopened, &progress)?;
                 }
                 eprintln!(
-                    "{} -> {} v{}: {} downloads ({} bytes), {} moves, {} retired",
+                    "{} -> {} v{}: {} downloads ({} bytes), {} moves, {} retired, {} originals, {} bytes reusable in reverse",
                     local.branch.id(),
                     target.id(),
                     plan.summary.version,
                     plan.summary.install,
                     plan.summary.download,
                     plan.summary.move_count,
-                    plan.summary.remove
+                    plan.summary.remove,
+                    plan.originals.len(),
+                    reusable
                 );
             }
         }
