@@ -340,14 +340,14 @@ dt, #counter, #tip { font-size: 13px; color: var(--muted); }
 dd { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
 #download { color: var(--gold); }
 #back { margin-right: auto; }
-/* Keep the error and actions in view even when the list of changes is long. */
-#flow:has(#review:not([hidden])), #review { display: flex; flex-direction: column; }
+/* Closing a dialog removes [open] but leaves the last section selected. */
+#flow[open]:has(#review:not([hidden])), #review { display: flex; flex-direction: column; }
 #review { min-height: 0; }
 #writeError { display: block; white-space: pre-line; line-height: 1.5; max-height: 6em; overflow-y: auto; }
 #notes { padding-left: 18px; margin-top: 7px; min-height: 1.6em; overflow-y: auto; }
 #notes:empty { display: none; }
 @media (max-height: 680px) {
-    #flow:has(#review:not([hidden])) { padding-block: 21px; }
+    #flow[open]:has(#review:not([hidden])) { padding-block: 21px; }
     #review .route { margin-top: 10px; }
     #review .route, #review dl { padding-block: 7px; }
     #review p, #review ul { margin-top: 7px; font-size: 13px; line-height: 1.5; }
