@@ -37,6 +37,20 @@ impl Drop for Task<'_> {
 }
 
 impl Desktop {
+    fn take_plan(&self, token: &str) -> Reply<plan::Plan> {
+        self.preview
+            .lock()
+            .unwrap()
+            .take_if(|plan| plan.summary.token == token)
+            .ok_or_else(|| "计划已失效，请重新检测".into())
+    }
+
+    fn save_plan(&self, plan: plan::Plan) -> plan::Summary {
+        let summary = plan.summary.clone();
+        *self.preview.lock().unwrap() = Some(plan);
+        summary
+    }
+
     fn begin(&self, app: AppHandle) -> Result<Task<'_>> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.is_none(), "已有操作正在进行");
@@ -234,21 +248,33 @@ async fn preview(
     let plan = plan::preview(&state.http, &path, target, &task.progress)
         .await
         .map_err(message)?;
-    let summary = plan.summary.clone();
-    *state.preview.lock().unwrap() = Some(plan);
-    Ok(summary)
+    Ok(state.save_plan(plan))
+}
+
+#[tauri::command]
+async fn predownload(
+    app: AppHandle,
+    state: State<'_, Desktop>,
+    token: String,
+) -> Reply<plan::Summary> {
+    let task = state.begin(app).map_err(message)?;
+    let plan = state.take_plan(&token)?;
+    let http = state.http.clone();
+    let progress = task.progress.clone();
+    let handle = tokio::runtime::Handle::current();
+    let updated = tauri::async_runtime::spawn_blocking(move || {
+        handle.block_on(engine::predownload(&http, plan, &progress))
+    })
+    .await
+    .map_err(|e| format!("预下载任务异常，请重新检测 {e}"))?
+    .map_err(message)?;
+    Ok(state.save_plan(updated))
 }
 
 #[tauri::command]
 async fn apply(app: AppHandle, state: State<'_, Desktop>, token: String) -> Reply<String> {
     let task = state.begin(app).map_err(message)?;
-    let plan = state
-        .preview
-        .lock()
-        .unwrap()
-        .take()
-        .filter(|plan| plan.summary.token == token)
-        .ok_or("计划已失效，请重新检测")?;
+    let plan = state.take_plan(&token)?;
     let http = state.http.clone();
     let progress = task.progress.clone();
     let handle = tokio::runtime::Handle::current();
@@ -339,6 +365,7 @@ pub fn run() {
             open_link,
             launch,
             preview,
+            predownload,
             apply,
             recover,
             cancel

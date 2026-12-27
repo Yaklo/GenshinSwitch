@@ -11,6 +11,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{fs, time::Duration};
+use uuid::Uuid;
+
+const PLAN_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
 fn verify_sources(plan: &Plan, cache: &Cache, p: &Progress) -> Result<()> {
     let root = &plan.game.path;
@@ -57,10 +60,11 @@ fn recheck(plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-/// A cached plan can only be executed after confirming the release is still live.
-pub async fn apply(http: &Http, plan: Plan, p: &Progress) -> Result<String> {
+/// Both actions are tied to a human-reviewed plan and current official metadata.
+async fn validate_release(http: &Http, plan: &Plan, p: &Progress) -> Result<()> {
+    p.check()?;
     ensure!(
-        plan.created.elapsed() < Duration::from_secs(15 * 60),
+        plan.created.elapsed() < PLAN_LIFETIME,
         "预览已过期，请重新检测"
     );
     p.begin("重新核对官方版本", "检查分支与下载包是否有更新", 0, "none");
@@ -73,7 +77,66 @@ pub async fn apply(http: &Http, plan: Plan, p: &Progress) -> Result<String> {
         src.version == plan.game.version && dst.version == plan.game.version && new_sdk == plan.sdk,
         "官方发布信息已变化，请重新检测"
     );
+    p.check()
+}
+
+pub async fn apply(http: &Http, plan: Plan, p: &Progress) -> Result<String> {
+    validate_release(http, &plan, p).await?;
     execute(http, plan, p).await
+}
+
+pub async fn predownload(http: &Http, plan: Plan, p: &Progress) -> Result<Plan> {
+    validate_release(http, &plan, p).await?;
+    cache_targets(http, plan, p).await
+}
+
+/// Never open a game transaction, stage a file, or cache outgoing originals.
+/// The only destination is the same verified cache used by a future switch.
+async fn cache_targets(http: &Http, mut plan: Plan, p: &Progress) -> Result<Plan> {
+    p.check()?;
+    let root = plan.game.path.clone();
+    transaction::ready(&root)?;
+    ensure!(
+        Install::read(&root)? == plan.game,
+        "本机配置已变化，请重新检测"
+    );
+    p.begin("检查缓存空间", "检查目标分支的差异资源", 0, "none");
+    let cache = plan.target_cache(http.cache());
+    cache.check_predownload_space()?;
+    let client = http.clone().with_cache(cache);
+    p.begin(
+        "预下载并校验差异资源",
+        "只写入转服缓存",
+        plan.summary.download + plan.summary.cached,
+        "bytes",
+    );
+    for (manifest, asset) in plan.payloads() {
+        p.check()?;
+        p.detail(&asset.path);
+        sophon::predownload(&client, manifest, asset, p).await?;
+    }
+    p.check()?;
+    p.detail("官方渠道组件");
+    sdk::predownload(&client, plan.summary.target, &plan.sdk, p).await?;
+    p.check()?;
+
+    // Return a fresh, single-use token. Never extend the lifetime of a
+    // stale file plan if the download took longer than the review window.
+    if plan.created.elapsed() >= PLAN_LIFETIME {
+        plan = plan::preview(http, &root, plan.summary.target, p)
+            .await
+            .context("资源已缓存，原计划已过期，请重新检测")?;
+    } else {
+        plan.estimate_cache(client.cache(), p)?;
+        plan.summary.available = platform::available(&root)?;
+        plan.summary.token = Uuid::new_v4().to_string();
+    }
+    p.check()?;
+    ensure!(
+        plan.summary.download == 0,
+        "部分目标资源未能保存在缓存中，请检查缓存空间后重新检测"
+    );
+    Ok(plan)
 }
 
 async fn execute(http: &Http, mut plan: Plan, p: &Progress) -> Result<String> {
@@ -85,9 +148,10 @@ async fn execute(http: &Http, mut plan: Plan, p: &Progress) -> Result<String> {
         platform::available(&root)? >= plan.summary.required,
         "磁盘可用空间不足"
     );
-    let http = http
-        .clone()
-        .with_cache(http.cache().reserving(plan.summary.required));
+    let cache = plan
+        .target_cache(http.cache())
+        .reserving(plan.summary.required);
+    let http = http.clone().with_cache(cache);
     verify_sources(&plan, http.cache(), p)?;
     p.check()?;
     let _guard = transaction::write_lock(&root)?;
@@ -131,10 +195,8 @@ async fn prepare(
         plan.summary.download + plan.summary.cached,
         "bytes",
     );
-    for &(i, j) in &plan.downloads {
+    for (m, a) in plan.payloads() {
         p.check()?;
-        let m = &plan.target[i];
-        let a = &m.files[j];
         p.detail(&a.path);
         let output = paths::safe(&tx.stage, &a.path)?;
         fs::create_dir_all(output.parent().context("资源路径无效")?)?;
@@ -320,6 +382,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn predownload_populates_only_target_cache_and_keeps_game_untouched() -> Result<()> {
+        let game = example()?;
+        let dir = game.path();
+        let temp = tempfile::tempdir()?;
+        let cache = Cache::new(temp.path().into());
+        let http = Http::new()?.with_cache(cache.clone());
+        let p = Progress::default();
+        let make = || make_plan(dir, Branch::Os, sdk::Package::default());
+        let mut plan = make()?;
+        let original = plan.game.clone();
+        let token = plan.summary.token.clone();
+        let bytes = plan.summary.download;
+        assert!(bytes > 0);
+        // Lack of space for staging does not prevent using a separate cache.
+        plan.summary.available = 0;
+        let ready = cache_targets(&http, plan, &p).await?;
+        assert_ne!(ready.summary.token, token);
+        assert_eq!((ready.summary.download, ready.summary.cached), (0, bytes));
+        assert_eq!(Install::read(dir)?, original);
+        assert!(!dir.join(paths::WORK).exists());
+        assert!(!dir.join(Branch::Os.data()).exists());
+        for asset in plan::assets(&sample(Branch::Cn)) {
+            plan::hash(asset).verify(&dir.join(&asset.path), None)?;
+            assert_eq!(asset.cached_bytes(&cache, &p)?, 0);
+        }
+        // Three input files in this fixture share one target block.
+        assert_eq!(cache.info()?.files, 1);
+        assert_eq!(fs::read(dir.join("YuanShen_Data/private"))?, b"untouched");
+        drop(ready);
+        drop(http);
+        drop(cache);
+
+        let reopened = Http::new()?.with_cache(Cache::new(temp.path().into()));
+        let mut next = make()?;
+        next.estimate_cache(reopened.cache(), &p)?;
+        assert_eq!((next.summary.download, next.summary.cached), (0, bytes));
+        // Only an explicit second action may switch this simulated game.
+        execute(&reopened, next, &Progress::default()).await?;
+        assert_eq!(Install::read(dir)?.branch, Branch::Os);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn predownload_refuses_expired_cancelled_or_unwritable_plans() -> Result<()> {
+        let game = example()?;
+        let dir = game.path();
+        let make = || make_plan(dir, Branch::Os, sdk::Package::default());
+        let http = Http::new()?;
+        let mut expired = make()?;
+        expired.created -= PLAN_LIFETIME;
+        assert!(
+            predownload(&http, expired, &Progress::default())
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("已过期")
+        );
+        let p = Progress::default();
+        p.cancel()?;
+        assert!(
+            predownload(&http, make()?, &p)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("取消")
+        );
+        assert!(
+            cache_targets(&http, make()?, &Progress::default())
+                .await
+                .is_err()
+        );
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("occupied");
+        fs::write(&file, b"not a cache")?;
+        let http = http.with_cache(Cache::new(file.clone()));
+        assert!(
+            cache_targets(&http, make()?, &Progress::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(file)?, b"not a cache");
+        assert!(!dir.join(paths::WORK).exists());
+        assert_eq!(Install::read(dir)?.branch, Branch::Cn);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn domestic_global_round_trip() -> Result<()> {
         let tmp = example()?;
         let dir = tmp.path();
@@ -447,6 +598,12 @@ mod tests {
     async fn live_bili_round_trip() -> Result<()> {
         let tmp = example()?;
         let cache = tempfile::tempdir()?;
+        let release = sophon::release(&Http::new()?, Branch::Cn).await?;
+        let ini = tmp.path().join("config.ini");
+        fs::write(
+            &ini,
+            fs::read_to_string(&ini)?.replace("7.3.0", &release.version),
+        )?;
         for (idx, branch) in [Branch::Bili, Branch::Cn, Branch::Bili]
             .into_iter()
             .enumerate()
@@ -463,6 +620,19 @@ mod tests {
                 );
             } else {
                 assert_eq!(plan.summary.cached, 0);
+            }
+            if idx == 0 {
+                let initial = plan.game.clone();
+                let size = plan.summary.download;
+                plan = predownload(&http, plan, &Progress::default()).await?;
+                assert!(size > 0);
+                assert_eq!((plan.summary.cached, plan.summary.download), (size, 0));
+                assert_eq!(Install::read(tmp.path())?, initial);
+                assert!(!tmp.path().join(paths::WORK).exists());
+                assert!(!tmp.path().join("sdk_pkg_version").exists());
+                eprintln!(
+                    "Bili predownload verified {size} bytes without installing SDK or creating a transaction"
+                );
             }
             execute(&http, plan, &Progress::default()).await?;
             assert_eq!(Install::read(tmp.path())?.branch, branch);

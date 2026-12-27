@@ -39,6 +39,18 @@ pub struct Package {
 }
 
 impl Package {
+    pub fn cache_key(&self) -> Option<Key> {
+        self.archive.as_ref().map(Archive::key)
+    }
+
+    fn target(&self, branch: Branch) -> Result<Option<Archive>> {
+        ensure!(
+            self.archive.is_some() == (branch == Branch::Bili),
+            "缺少哔哩哔哩渠道包或与目标分支不符"
+        );
+        Ok(self.archive.clone())
+    }
+
     /// A process-local index alone cannot supply the files for staging.
     /// Report only ZIP bytes that can be reused directly from disk.
     pub fn cached_bytes(&self, cache: &Cache) -> u64 {
@@ -320,9 +332,18 @@ struct VerifiedZip {
     index: VerifiedIndex,
 }
 
+enum Acquisition {
+    BestEffort,
+    Predownload(Progress),
+}
+
 impl Archive {
+    fn key(&self) -> Key {
+        Key::sdk(&self.md5, self.size)
+    }
+
     fn cached(&self, cache: &Cache) -> Option<VerifiedZip> {
-        let key = Key::sdk(&self.md5, self.size);
+        let key = self.key();
         let bytes = cache.read(&key)?;
         match VerifiedIndex::read(self, &bytes) {
             Ok(index) => Some(VerifiedZip { bytes, index }),
@@ -333,23 +354,47 @@ impl Archive {
         }
     }
 
-    fn store_verified(&self, cache: &Cache, bytes: Vec<u8>) -> Result<VerifiedZip> {
+    fn store_verified(
+        &self,
+        cache: &Cache,
+        bytes: Vec<u8>,
+        policy: Acquisition,
+    ) -> Result<VerifiedZip> {
         let index = VerifiedIndex::read(self, &bytes)?;
-        cache.store(&Key::sdk(&self.md5, self.size), &bytes);
+        match policy {
+            Acquisition::BestEffort => cache.store(&self.key(), &bytes),
+            Acquisition::Predownload(progress) => {
+                progress.check()?;
+                cache
+                    .store_required(&self.key(), &bytes)
+                    .context("无法保存哔哩哔哩渠道包，请检查缓存目录及可用空间")?;
+            }
+        }
         Ok(VerifiedZip { bytes, index })
     }
 
-    async fn acquire(self, http: &Http) -> Result<VerifiedZip> {
+    async fn acquire(self, http: &Http, policy: Acquisition) -> Result<VerifiedZip> {
         let disk = http.clone();
         let metadata = self.clone();
         if let Some(hit) =
             tokio::task::spawn_blocking(move || metadata.cached(disk.cache())).await?
         {
+            if let Acquisition::Predownload(progress) = &policy {
+                progress.check()?;
+                progress.advance(hit.index.size);
+            }
             return Ok(hit);
         }
-        let bytes = http.bytes(&self.url, self.size).await?;
+        let bytes = match &policy {
+            Acquisition::BestEffort => http.bytes(&self.url, self.size).await?,
+            Acquisition::Predownload(progress) => {
+                progress.check()?;
+                http.bytes_progress(&self.url, self.size, progress).await?
+            }
+        };
         let disk = http.clone();
-        tokio::task::spawn_blocking(move || self.store_verified(disk.cache(), bytes)).await?
+        tokio::task::spawn_blocking(move || self.store_verified(disk.cache(), bytes, policy))
+            .await?
     }
 }
 
@@ -365,10 +410,34 @@ pub async fn official_index(http: &Http) -> Result<Vec<Entry>> {
     if let Some(known) = cache.as_ref().filter(|v| v.matches(&archive)) {
         return Ok(known.files.clone());
     }
-    let verified = archive.acquire(http).await?.index;
+    let verified = archive.acquire(http, Acquisition::BestEffort).await?.index;
     let files = verified.files.clone();
     *cache = Some(verified);
     Ok(files)
+}
+
+/// Preloading needs the actual ZIP on disk, even when CURRENT already holds
+/// its index. It never stages any files or touches the game directory.
+pub async fn predownload(
+    http: &Http,
+    branch: Branch,
+    package: &Package,
+    progress: &Progress,
+) -> Result<()> {
+    progress.check()?;
+    let Some(archive) = package.target(branch)? else {
+        return Ok(());
+    };
+    ensure!(http.cache().enabled(), "请先启用缓存，再预下载渠道包");
+    let mut current = CURRENT.lock().await;
+    progress.check()?;
+    let index = archive
+        .acquire(http, Acquisition::Predownload(progress.clone()))
+        .await?
+        .index;
+    progress.check()?;
+    *current = Some(index);
+    Ok(())
 }
 
 pub async fn stage(
@@ -379,14 +448,12 @@ pub async fn stage(
     progress: &Progress,
 ) -> Result<Vec<Entry>> {
     progress.check()?;
-    let Some(archive) = package.archive.clone() else {
-        ensure!(branch != Branch::Bili, "缺少哔哩哔哩渠道包");
+    let Some(archive) = package.target(branch)? else {
         return Ok(Vec::new());
     };
-    ensure!(branch == Branch::Bili, "渠道包与目标分支不符");
     let mut current = CURRENT.lock().await;
     progress.check()?;
-    let VerifiedZip { bytes, index } = archive.acquire(http).await?;
+    let VerifiedZip { bytes, index } = archive.acquire(http, Acquisition::BestEffort).await?;
     // The progress total includes cached and transferred bytes exactly once.
     progress.advance(index.size);
     let stage = stage.to_owned();
@@ -458,6 +525,10 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     const DLL: &str = "YuanShen_Data/Plugins/PCGameSDK.dll";
@@ -570,19 +641,29 @@ mod tests {
         }
     }
 
+    fn record_progress() -> (Progress, Arc<AtomicU64>) {
+        let done = Arc::new(AtomicU64::new(0));
+        let output = done.clone();
+        let progress = Progress::new(move |event| {
+            let value = serde_json::to_value(event).unwrap();
+            output.store(value["done"].as_u64().unwrap(), Ordering::Relaxed);
+        });
+        (progress, done)
+    }
+
     #[tokio::test]
     async fn disk_hit_stages_without_network_and_counts_progress() -> Result<()> {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicU64, Ordering},
-        };
         let dir = tempfile::tempdir()?;
         let cache_dir = dir.path().join("cache");
         let text = row(DLL);
         let bytes = archive(&[(INDEX, text.as_bytes()), (DLL, b"abc")]);
         let mut meta = description(&bytes);
         let expected = meta
-            .store_verified(&Cache::new(cache_dir.clone()), bytes)?
+            .store_verified(
+                &Cache::new(cache_dir.clone()),
+                bytes,
+                Acquisition::Predownload(Progress::default()),
+            )?
             .index;
         // A fresh handle has no in-process file state. The URL cannot be
         // downloaded by Http, so a successful stage proves disk reuse.
@@ -595,18 +676,68 @@ mod tests {
         };
         assert_eq!(package.cached_bytes(http.cache()), expected.size);
         assert_eq!(Package::default().cached_bytes(http.cache()), 0);
-        let done = Arc::new(AtomicU64::new(0));
-        let output = done.clone();
-        let progress = Progress::new(move |event| {
-            let value = serde_json::to_value(event).unwrap();
-            output.store(value["done"].as_u64().unwrap(), Ordering::Relaxed);
-        });
+        let (progress, done) = record_progress();
+        progress.begin("preload", "", expected.size, "bytes");
+        predownload(&http, Branch::Bili, &package, &progress).await?;
+        assert_eq!(done.load(Ordering::Relaxed), expected.size);
+        assert!(http.cache().read(&package.cache_key().unwrap()).is_some());
+        assert!(!dir.path().join("cache").join(INDEX).exists());
         progress.begin("sdk", "", expected.size, "bytes");
         let dest = tempfile::tempdir()?;
         let result = stage(&http, Branch::Bili, &package, dest.path(), &progress).await?;
         assert_eq!(result, expected.files);
         assert_eq!(done.load(Ordering::Relaxed), expected.size);
         assert_eq!(fs::read(dest.path().join(DLL))?, b"abc");
+        // The in-memory index cannot substitute for the evicted package.
+        http.cache().invalidate(&package.cache_key().unwrap());
+        assert!(
+            predownload(&http, Branch::Bili, &package, &progress)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn predownload_requires_the_right_branch_and_writable_cache() -> Result<()> {
+        let disabled = Cache::default();
+        let http = Http::new()?.with_cache(disabled.clone());
+        let empty = Package::default();
+        assert!(empty.cache_key().is_none());
+        let p = Progress::default();
+        for branch in [Branch::Cn, Branch::Os] {
+            predownload(&http, branch, &empty, &p).await?;
+        }
+        assert!(predownload(&http, Branch::Bili, &empty, &p).await.is_err());
+        let text = row(DLL);
+        let bytes = archive(&[(INDEX, text.as_bytes()), (DLL, b"abc")]);
+        let meta = description(&bytes);
+        let package = Package {
+            archive: Some(meta.clone()),
+            download_size: meta.size,
+            ..Package::default()
+        };
+        assert!(predownload(&http, Branch::Cn, &package, &p).await.is_err());
+        assert!(
+            predownload(&http, Branch::Bili, &package, &p)
+                .await
+                .is_err()
+        );
+        assert!(
+            meta.store_verified(
+                &disabled,
+                bytes.clone(),
+                Acquisition::Predownload(p.clone())
+            )
+            .is_err()
+        );
+        meta.store_verified(&disabled, bytes, Acquisition::BestEffort)?;
+        p.cancel()?;
+        assert!(
+            predownload(&http, Branch::Bili, &package, &p)
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -627,11 +758,19 @@ mod tests {
         cache.store(&key, &bad);
         assert_eq!(package.cached_bytes(&cache), 0);
         assert!(cache.read(&key).is_none());
-        meta.store_verified(&cache, valid)?;
+        meta.store_verified(&cache, valid, Acquisition::BestEffort)?;
         assert_eq!(package.cached_bytes(&cache), meta.size);
         let no_index = archive(&[(DLL, b"abc")]);
         let other = description(&no_index);
-        assert!(other.store_verified(&cache, no_index).is_err());
+        assert!(
+            other
+                .store_verified(
+                    &cache,
+                    no_index,
+                    Acquisition::Predownload(Progress::default())
+                )
+                .is_err()
+        );
         assert!(cache.read(&Key::sdk(&other.md5, other.size)).is_none());
         Ok(())
     }
@@ -721,11 +860,16 @@ mod tests {
         for branch in [Branch::Cn, Branch::Bili, Branch::Os] {
             let dir = tempfile::tempdir()?;
             let package = fetch(&http, branch).await?;
+            let (progress, done) = record_progress();
+            progress.begin("preload", "", package.download_size, "bytes");
+            predownload(&http, branch, &package, &progress).await?;
+            assert_eq!(done.load(Ordering::Relaxed), package.download_size);
+            assert_eq!(package.cached_bytes(http.cache()), package.download_size);
+            assert!(!cache.path().join(INDEX).exists() && !cache.path().join(DLL).exists());
             let files = stage(&http, branch, &package, dir.path(), &Progress::default()).await?;
             assert_eq!(files.is_empty(), branch != Branch::Bili);
             if branch == Branch::Bili {
                 let meta = package.archive.as_ref().unwrap();
-                assert_eq!(package.cached_bytes(http.cache()), meta.size);
                 assert!(
                     CURRENT
                         .lock()

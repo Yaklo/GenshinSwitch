@@ -1,10 +1,12 @@
-//! Best-effort cache, shared across branches and application restarts.
+//! Shared across branches and restarts. Switching tolerates a failed cache
+//! write, but a predownload must persist all requested resources.
 //! Every consumer must validate bytes against current official metadata.
 //! No URLs, game paths, credentials or account data are stored here.
 use crate::{paths, platform};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{Read, Write},
     path::PathBuf,
@@ -104,6 +106,9 @@ struct Entry {
 pub struct Cache {
     directory: Option<Arc<Directory>>,
     reserve: u64,
+    // Do not evict a target block to make room for another part of the
+    // same plan, including while saving the outgoing branch on switch.
+    protected: Arc<HashMap<PathBuf, u64>>,
 }
 
 impl Cache {
@@ -119,6 +124,7 @@ impl Cache {
                 usage: Mutex::default(),
             })),
             reserve: RESERVE,
+            protected: Arc::default(),
         }
     }
 
@@ -132,6 +138,51 @@ impl Cache {
 
     pub fn enabled(&self) -> bool {
         self.directory.is_some()
+    }
+
+    pub fn protecting(&self, keys: impl Iterator<Item = Key>) -> Self {
+        let Some(dir) = &self.directory else {
+            return self.clone();
+        };
+        let protected = keys
+            .filter_map(|key| Some((dir.path.join(key.filename()?), key.size)))
+            .collect();
+        Self {
+            protected: Arc::new(protected),
+            ..self.clone()
+        }
+    }
+
+    /// Check the cache volume, independently of space for installing the
+    /// game. Keys are unique and hold the decompressed size for game blocks.
+    pub fn check_predownload_space(&self) -> Result<()> {
+        let dir = self.directory.as_ref().context("未启用转服缓存")?;
+        let _guard = dir.lock().context("无法写入转服缓存，请检查缓存目录")?;
+        let mut total = 0u64;
+        let mut missing = 0u64;
+        for (file, &size) in self.protected.iter() {
+            total = total.saturating_add(size);
+            ensure!(
+                total <= dir.limit,
+                "目标资源超过缓存容量上限，请直接切换分支"
+            );
+            let meta = paths::regular(file)?;
+            ensure!(
+                meta.as_ref().is_none_or(|m| m.is_file()),
+                "缓存文件路径已被占用"
+            );
+            if meta.is_none_or(|m| m.len() != size) {
+                missing += size;
+            }
+        }
+        if missing > 0 {
+            ensure!(
+                platform::available(&dir.path)? >= self.reserve.saturating_add(missing),
+                "缓存所在磁盘空间不足，需为差异文件腾出 {} MiB 并保留 1 GiB 可用空间",
+                missing.div_ceil(1024 * 1024)
+            );
+        }
+        Ok(())
     }
 
     pub fn read(&self, key: &Key) -> Option<Vec<u8>> {
@@ -160,11 +211,17 @@ impl Cache {
     }
 
     pub fn store(&self, key: &Key, bytes: &[u8]) {
-        if let (Some(dir), Some(name)) = (&self.directory, key.filename())
-            && bytes.len() as u64 == key.size
-        {
-            let _ = dir.store(&name, bytes, self.reserve);
+        if self.enabled() {
+            let _ = self.store_required(key, bytes);
         }
+    }
+
+    pub fn store_required(&self, key: &Key, bytes: &[u8]) -> Result<()> {
+        let dir = self.directory.as_ref().context("未启用转服缓存")?;
+        let name = key.filename().context("资源大小或校验值无效")?;
+        ensure!(bytes.len() as u64 == key.size, "缓存写入长度不符");
+        dir.store(&name, bytes, self.reserve, &self.protected)
+            .context("无法保存转服缓存")
     }
 
     pub fn invalidate(&self, key: &Key) {
@@ -269,7 +326,7 @@ impl Directory {
         Ok(entries)
     }
 
-    fn make_room(&self, size: u64) -> Result<u64> {
+    fn make_room(&self, size: u64, protected: &HashMap<PathBuf, u64>) -> Result<u64> {
         let mut entries = self.entries()?;
         let mut used = entries.iter().map(|e| e.size).sum::<u64>();
         // Amortize scans when full. Only one writer holds the directory lock,
@@ -284,7 +341,7 @@ impl Directory {
             if !entry.partial && used <= budget {
                 break;
             }
-            if fs::remove_file(&entry.file).is_ok() {
+            if !protected.contains_key(&entry.file) && fs::remove_file(&entry.file).is_ok() {
                 used -= entry.size;
             }
         }
@@ -292,7 +349,13 @@ impl Directory {
         Ok(used)
     }
 
-    fn store(&self, name: &str, data: &[u8], reserve: u64) -> Result<()> {
+    fn store(
+        &self,
+        name: &str,
+        data: &[u8],
+        reserve: u64,
+        protected: &HashMap<PathBuf, u64>,
+    ) -> Result<()> {
         let size = data.len() as u64;
         ensure!(size <= self.limit, "资源超过缓存上限");
         let mut usage = self
@@ -316,7 +379,7 @@ impl Directory {
         let modified = self.check()?.modified()?;
         let used = match usage.take() {
             Some((stamp, used)) if stamp == modified && used <= self.limit - size => used,
-            _ => self.make_room(size)?,
+            _ => self.make_room(size, protected)?,
         };
         let replaced = paths::regular(&dest)?.map_or(0, |m| m.len());
         let temp = self
@@ -376,6 +439,37 @@ mod tests {
         assert_eq!(fs::read(private)?, b"private");
         assert_eq!(fs::read(root.join("config.ini"))?, b"config");
         assert_eq!(fs::read(root.join("chunk-bad-3.bin"))?, b"other");
+        Ok(())
+    }
+
+    #[test]
+    fn predownload_reserves_unique_blocks_and_protects_them_during_switch() -> Result<()> {
+        let tmp = tempdir()?;
+        let cache = Cache::with_limit(tmp.path().into(), 6);
+        let chunk = || Key::chunk(DIGEST, 3);
+        let sdk = || Key::sdk(DIGEST, 3);
+        let other = || Key::manifest(DIGEST, 3);
+        cache.store_required(&chunk(), b"abc")?;
+        cache.store_required(&other(), b"abc")?;
+        let plan = cache.protecting([chunk(), sdk(), chunk()].into_iter());
+        plan.check_predownload_space()?;
+        plan.store_required(&sdk(), b"abc")?;
+        assert!(plan.read(&other()).is_none());
+        // Saving a replaced original is optional and must not evict the
+        // already downloaded target blocks, even when the cache is full.
+        plan.reserving(1).store(&other(), b"abc");
+        assert!(plan.read(&chunk()).is_some() && plan.read(&sdk()).is_some());
+        assert_eq!(plan.info()?.used, 6);
+        let too_large = cache.protecting([chunk(), sdk(), other()].into_iter());
+        assert!(too_large.check_predownload_space().is_err());
+        assert!(
+            cache
+                .protecting(std::iter::once(other()))
+                .reserving(u64::MAX)
+                .check_predownload_space()
+                .is_err()
+        );
+        assert!(Cache::default().store_required(&chunk(), b"abc").is_err());
         Ok(())
     }
 

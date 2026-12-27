@@ -1,4 +1,4 @@
-use crate::cache::Cache;
+use crate::{cache::Cache, progress::Progress};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Url, redirect::Policy};
 use serde_json::Value;
@@ -60,7 +60,13 @@ impl Http {
         &self.cache
     }
 
-    async fn get(&self, url: &Url, limit: u64) -> Result<Vec<u8>> {
+    async fn get(
+        &self,
+        url: &Url,
+        limit: u64,
+        progress: Option<&Progress>,
+        reported: &mut u64,
+    ) -> Result<Vec<u8>> {
         let mut response = self
             .client
             .get(url.clone())
@@ -83,17 +89,52 @@ impl Http {
                 "接收资源大小超限"
             );
             body.extend_from_slice(&part);
+            if let Some(p) = progress {
+                p.check()?;
+                // An interrupted request can restart at byte zero. Only
+                // credit bytes beyond the furthest point already reported.
+                let received = body.len() as u64;
+                if received > *reported {
+                    p.advance(received - *reported);
+                    *reported = received;
+                }
+            }
         }
         Ok(body)
     }
 
     pub async fn bytes(&self, url: &str, limit: u64) -> Result<Vec<u8>> {
+        self.download(url, limit, None).await
+    }
+
+    pub async fn bytes_progress(
+        &self,
+        url: &str,
+        limit: u64,
+        progress: &Progress,
+    ) -> Result<Vec<u8>> {
+        self.download(url, limit, Some(progress)).await
+    }
+
+    async fn download(
+        &self,
+        url: &str,
+        limit: u64,
+        progress: Option<&Progress>,
+    ) -> Result<Vec<u8>> {
         let url = Url::parse(url)?;
         ensure!(official(&url), "拒绝非官方的接口或 CDN");
+        let mut reported = 0;
         for attempt in 0..=2 {
-            match self.get(&url, limit).await {
+            if let Some(p) = progress {
+                p.check()?;
+            }
+            match self.get(&url, limit, progress, &mut reported).await {
                 Ok(body) => return Ok(body),
                 Err(err) => {
+                    if let Some(p) = progress {
+                        p.check()?;
+                    }
                     let retry = err.downcast_ref::<reqwest::Error>().is_some_and(|e| {
                         e.is_timeout()
                             || e.is_connect()

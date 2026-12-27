@@ -10,12 +10,20 @@ use crate::progress::Progress;
 
 impl Asset {
     pub fn fixture(path: &str, bytes: &[u8]) -> Self {
+        // Simulate only the network response. Fixtures go through the same
+        // decompression, cache and checksum paths as real downloads.
+        let (parts, fixture) = if bytes.is_empty() {
+            (vec![], None)
+        } else {
+            let (part, wire) = part(bytes);
+            (vec![part], Some(wire))
+        };
         Self {
             path: path.into(),
             size: bytes.len() as u64,
             md5: digest(bytes),
-            parts: Vec::new(),
-            fixture: Some(bytes.to_vec()),
+            parts,
+            fixture,
         }
     }
 }
@@ -131,10 +139,58 @@ fn only_validated_plain_chunks_are_persisted() -> Result<()> {
     let key = Key::chunk(&part.md5, part.size);
     let mut corrupt = wire.clone();
     corrupt[0] ^= 1;
-    assert!(part.accept(&cache, &corrupt).is_err());
+    assert!(part.accept(&cache, &corrupt, true).is_err());
     assert!(cache.read(&key).is_none());
-    part.accept(&cache, &wire)?;
+    part.accept(&cache, &wire, false)?;
     assert_eq!(cache.read(&key).as_deref(), Some(b"data".as_slice()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn predownload_persists_only_chunks_and_checks_whole_file_on_hits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("cache");
+    let manifest = Manifest::fixture(vec![]);
+    let progress = Progress::default();
+    let mut asset = Asset::fixture("target.bin", b"official");
+    let http = Http::new()?.with_cache(Cache::new(folder.clone()));
+    predownload(&http, &manifest, &asset, &progress).await?;
+    let keys: Vec<_> = asset.cache_keys().collect();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(http.cache().read(&keys[0]).unwrap(), b"official");
+    assert_eq!(http.cache().info()?.files, 1);
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+    assert!(!folder.join(&asset.path).exists());
+
+    // Disable the synthetic download. The reopened cache is the only source.
+    asset.fixture = None;
+    let reopened = Http::new()?.with_cache(Cache::new(folder));
+    predownload(&reopened, &manifest, &asset, &progress).await?;
+    asset.md5 = digest(b"different");
+    assert!(
+        predownload(&reopened, &manifest, &asset, &progress)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cache_write_errors_only_block_predownload() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let blocked = dir.path().join("file");
+    std::fs::write(&blocked, b"unrelated")?;
+    let manifest = Manifest::fixture(vec![]);
+    let asset = Asset::fixture("asset", b"abc");
+    let p = Progress::default();
+    let http = Http::new()?;
+    assert!(predownload(&http, &manifest, &asset, &p).await.is_err());
+    let http = http.with_cache(Cache::new(blocked.clone()));
+    assert!(predownload(&http, &manifest, &asset, &p).await.is_err());
+    let output = dir.path().join("staged");
+    assemble(&http, &manifest, &asset, &output, &p).await?;
+    assert_eq!(std::fs::read(output)?, b"abc");
+    assert_eq!(std::fs::read(blocked)?, b"unrelated");
     Ok(())
 }
 
@@ -174,6 +230,10 @@ async fn original_chunks_can_be_reassembled_offline_and_credit_wire_progress() -
         asset.download_size()
     );
     let output = temp.path().join("staged");
+    progress.begin("预下载", "test", asset.download_size(), "bytes");
+    predownload(&http, &Manifest::fixture(vec![]), &asset, &progress).await?;
+    assert_eq!(done.load(Ordering::Relaxed), asset.download_size());
+    assert!(!output.exists());
     progress.begin("准备资源", "test", asset.download_size(), "bytes");
     // No URL is configured on the fixture, so any network request fails.
     assemble(
@@ -331,7 +391,7 @@ async fn assembled_file_is_exclusive_and_failed_output_is_removed() -> Result<()
 }
 
 #[tokio::test]
-#[ignore = "requests official game and voice manifests, assembles a small file in a temporary directory"]
+#[ignore = "requests official manifests, predownloads a small file, then assembles it offline in a temporary directory"]
 async fn live_sophon() -> Result<()> {
     let http = Http::new()?;
     for branch in [Branch::Cn, Branch::Bili, Branch::Os] {
@@ -346,7 +406,19 @@ async fn live_sophon() -> Result<()> {
         ensure!(smallest.size < 1 << 20, "未找到适合测试的小文件");
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("sample");
-        assemble(&http, &game, smallest, &path, &Progress::default()).await?;
+        let folder = dir.path().join("cache");
+        let p = Progress::default();
+        let download = Http::new()?.with_cache(Cache::new(folder.clone()));
+        predownload(&download, &game, smallest, &p).await?;
+        assert!(!path.exists());
+        drop(download);
+        let reopened = Http::new()?.with_cache(Cache::new(folder));
+        assert_eq!(
+            smallest.cached_bytes(reopened.cache(), &p)?,
+            smallest.download_size()
+        );
+        // No CDN prefix is provided to the new HTTP instance for assembly.
+        assemble(&reopened, &Manifest::fixture(vec![]), smallest, &path, &p).await?;
         assert_eq!(digest(&std::fs::read(path)?), smallest.md5);
         eprintln!(
             "{branch:?} {} game={} sample={} ({})",

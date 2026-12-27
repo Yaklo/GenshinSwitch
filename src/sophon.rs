@@ -4,7 +4,7 @@ mod archive;
 mod download;
 
 pub use archive::{Asset, Manifest};
-pub use download::assemble;
+pub use download::{assemble, predownload};
 
 use crate::{
     branch::Branch,

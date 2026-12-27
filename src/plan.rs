@@ -120,16 +120,30 @@ pub async fn preview(http: &Http, root: &Path, target: Branch, p: &Progress) -> 
 }
 
 impl Plan {
+    pub fn payloads(&self) -> impl Iterator<Item = (&Manifest, &Asset)> {
+        self.downloads.iter().map(|&(i, j)| {
+            let manifest = &self.target[i];
+            (manifest, &manifest.files[j])
+        })
+    }
+
+    pub fn target_cache(&self, cache: &Cache) -> Cache {
+        cache.protecting(
+            self.payloads()
+                .flat_map(|(_, asset)| asset.cache_keys())
+                .chain(self.sdk.cache_key()),
+        )
+    }
+
     /// Count the wire bytes saved by verified hits. No target payload is
-    /// downloaded until the user confirms, and staging rechecks every hit.
+    /// downloaded during detection, and staging rechecks every hit.
     pub fn estimate_cache(&mut self, cache: &Cache, p: &Progress) -> Result<()> {
         p.check()?;
         let total = self.summary.download + self.summary.cached;
         p.begin("检查转服缓存", "核对渠道包和差异分片", total, "bytes");
         let mut cached = self.sdk.cached_bytes(cache);
         p.advance(self.sdk.download_size);
-        for &(i, j) in &self.downloads {
-            let asset = &self.target[i].files[j];
+        for (_, asset) in self.payloads() {
             p.detail(&asset.path);
             cached += asset.cached_bytes(cache, p)?;
             p.advance(asset.download_size());

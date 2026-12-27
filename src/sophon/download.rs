@@ -45,14 +45,22 @@ impl Part {
         }
     }
 
-    pub(super) fn accept(&self, cache: &Cache, packed: &[u8]) -> Result<Vec<u8>> {
+    pub(super) fn accept(&self, cache: &Cache, packed: &[u8], required: bool) -> Result<Vec<u8>> {
         let plain = verify(self, packed)?;
-        cache.store(&self.key(), &plain);
+        if required {
+            cache.store_required(&self.key(), &plain)?;
+        } else {
+            cache.store(&self.key(), &plain);
+        }
         Ok(plain)
     }
 }
 
 impl Asset {
+    pub fn cache_keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.parts.iter().map(Part::key)
+    }
+
     /// Preview and assembly use identical checks. Count wire bytes here so
     /// progress and the projected network saving use the same units.
     pub fn cached_bytes(&self, cache: &Cache, progress: &Progress) -> Result<u64> {
@@ -111,25 +119,57 @@ impl Asset {
     }
 }
 
-async fn fetch(http: &Http, source: &Source, part: &Part, progress: &Progress) -> Result<Vec<u8>> {
+async fn fetch(
+    http: &Http,
+    source: &Source,
+    asset: &Asset,
+    index: usize,
+    progress: &Progress,
+    required: bool,
+) -> Result<Vec<u8>> {
     progress.check()?;
+    let part = &asset.parts[index];
     if http.cache().enabled() {
         let client = http.clone();
         let spec = part.clone();
         if let Some(plain) =
             tokio::task::spawn_blocking(move || spec.cached(client.cache())).await?
         {
+            progress.check()?;
+            progress.advance(part.packed);
             return Ok(plain);
         }
         progress.check()?;
     }
-    let bytes = http.bytes(&source.url(&part.name), part.packed).await?;
+    #[cfg(test)]
+    if let Some(wire) = &asset.fixture {
+        progress.advance(part.packed);
+        return part.accept(http.cache(), wire, required);
+    }
+    let bytes = http
+        .bytes_progress(&source.url(&part.name), part.packed, progress)
+        .await?;
     progress.check()?;
     let spec = part.clone();
     let client = http.clone();
-    tokio::task::spawn_blocking(move || spec.accept(client.cache(), &bytes))
+    tokio::task::spawn_blocking(move || spec.accept(client.cache(), &bytes, required))
         .await?
-        .with_context(|| format!("校验分片 {} 失败", part.name))
+        .with_context(|| format!("处理分片 {} 失败", part.name))
+}
+
+/// Fetch and validate every chunk in order, including the complete file hash.
+/// There is no staged file, so a failed cache write must fail the operation.
+pub async fn predownload(
+    http: &Http,
+    manifest: &Manifest,
+    asset: &Asset,
+    progress: &Progress,
+) -> Result<()> {
+    progress.check()?;
+    ensure!(http.cache().enabled(), "未启用资源缓存，无法预下载");
+    stream_asset(http, manifest, asset, None, progress)
+        .await
+        .with_context(|| format!("无法预下载 {}", asset.path))
 }
 
 /// Write a new file in the transaction's isolated staging directory.
@@ -145,7 +185,7 @@ pub async fn assemble(
     let mut file = fs::File::create_new(output)
         .await
         .with_context(|| format!("无法新建暂存文件 {}", output.display()))?;
-    let result = write_asset(http, manifest, asset, &mut file, progress).await;
+    let result = stream_asset(http, manifest, asset, Some(&mut file), progress).await;
     drop(file);
     if result.is_err() {
         let _ = fs::remove_file(output).await;
@@ -153,40 +193,36 @@ pub async fn assemble(
     result.with_context(|| format!("无法组装 {}", asset.path))
 }
 
-async fn write_asset(
+async fn stream_asset(
     http: &Http,
     manifest: &Manifest,
     asset: &Asset,
-    file: &mut fs::File,
+    mut output: Option<&mut fs::File>,
     progress: &Progress,
 ) -> Result<()> {
     let mut hash = Md5::new();
     let mut written = 0;
-    #[cfg(test)]
-    if let Some(data) = &asset.fixture {
-        file.write_all(data).await?;
-        hash.update(data);
-        written += data.len() as u64;
-        progress.advance(written);
-    }
+    let required = output.is_none();
     // buffered preserves manifest order, so random writes and re-reading the
     // assembled file are unnecessary. At most four chunks are in flight.
     let mut ready = stream::iter(0..asset.parts.len())
-        .map(|index| fetch(http, &manifest.chunks, &asset.parts[index], progress))
+        .map(|index| fetch(http, &manifest.chunks, asset, index, progress, required))
         .buffered(4);
-    for part in &asset.parts {
-        let plain = ready.try_next().await?.context("缺少分片")?;
+    while let Some(plain) = ready.try_next().await? {
         progress.check()?;
-        file.write_all(&plain).await?;
+        if let Some(file) = &mut output {
+            file.write_all(&plain).await?;
+        }
         hash.update(&plain);
         written += plain.len() as u64;
-        progress.advance(part.packed);
     }
     ensure!(
         written == asset.size && format!("{:x}", hash.finalize()) == asset.md5,
-        "组装后文件长度或 MD5 与清单不符"
+        "文件长度或 MD5 与清单不符"
     );
-    file.flush().await?;
-    file.sync_all().await?;
+    if let Some(file) = output {
+        file.flush().await?;
+        file.sync_all().await?;
+    }
     Ok(())
 }

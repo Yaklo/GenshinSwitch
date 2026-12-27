@@ -24,10 +24,6 @@ pub struct Asset {
 
 impl Asset {
     pub fn download_size(&self) -> u64 {
-        #[cfg(test)]
-        if self.fixture.is_some() {
-            return self.size;
-        }
         self.parts.iter().map(|p| p.packed).sum()
     }
 }
