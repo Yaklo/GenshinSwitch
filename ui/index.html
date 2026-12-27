@@ -143,11 +143,13 @@
             <ul id="notes"></ul>
             <p>
                 <span id="predownloadHint"></span><br>
-                <span class="warning">确认切换会改写游戏文件和渠道配置。切换前请退出游戏和官方启动器。</span>
+                <span id="switchWarning" class="warning">确认切换会改写游戏文件和渠道配置。切换前请退出游戏和官方启动器。</span>
+                <span id="writeError" class="warning" role="alert" hidden></span>
             </p>
             <div class="actions">
                 <button class="ghost" id="back">上一步</button>
                 <button class="ghost" id="predownload" aria-describedby="predownloadHint">预下载</button>
+                <button class="primary" id="recheck" aria-describedby="writeError" hidden>重新检测</button>
                 <button class="primary" id="commit">确认切换</button>
             </div>
         </section>
