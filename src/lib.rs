@@ -1,4 +1,5 @@
 pub mod branch;
+pub mod cache;
 mod desktop;
 pub mod engine;
 pub mod feed;

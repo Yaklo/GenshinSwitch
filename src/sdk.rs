@@ -14,7 +14,13 @@ use tokio::sync::Mutex;
 use url::Url;
 use zip::ZipArchive;
 
-use crate::{branch::Branch, net::Http, paths, progress::Progress};
+use crate::{
+    branch::Branch,
+    cache::{Cache, Key},
+    net::Http,
+    paths,
+    progress::Progress,
+};
 
 const INDEX: &str = "sdk_pkg_version";
 const ENTRY_LIMIT: usize = 2048;
@@ -30,6 +36,17 @@ pub struct Package {
     pub unpacked_size: u64,
     pub deprecated: Vec<String>,
     archive: Option<Archive>,
+}
+
+impl Package {
+    /// A process-local index alone cannot supply the files for staging.
+    /// Report only ZIP bytes that can be reused directly from disk.
+    pub fn cached_bytes(&self, cache: &Cache) -> u64 {
+        self.archive
+            .as_ref()
+            .and_then(|archive| archive.cached(cache))
+            .map_or(0, |zip| zip.index.size)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -276,6 +293,10 @@ impl VerifiedIndex {
             ensure!(raw.len() as u64 == size, "官方渠道清单长度异常");
         }
         let files = index(&raw, Branch::Bili)?;
+        ensure!(
+            zip.file_names().filter(|name| !name.ends_with('/')).count() == files.len(),
+            "官方渠道包文件数量与清单不符"
+        );
         for file in &files {
             let item = zip
                 .by_name(&file.path)
@@ -294,6 +315,44 @@ impl VerifiedIndex {
     }
 }
 
+struct VerifiedZip {
+    bytes: Vec<u8>,
+    index: VerifiedIndex,
+}
+
+impl Archive {
+    fn cached(&self, cache: &Cache) -> Option<VerifiedZip> {
+        let key = Key::sdk(&self.md5, self.size);
+        let bytes = cache.read(&key)?;
+        match VerifiedIndex::read(self, &bytes) {
+            Ok(index) => Some(VerifiedZip { bytes, index }),
+            Err(_) => {
+                cache.invalidate(&key);
+                None
+            }
+        }
+    }
+
+    fn store_verified(&self, cache: &Cache, bytes: Vec<u8>) -> Result<VerifiedZip> {
+        let index = VerifiedIndex::read(self, &bytes)?;
+        cache.store(&Key::sdk(&self.md5, self.size), &bytes);
+        Ok(VerifiedZip { bytes, index })
+    }
+
+    async fn acquire(self, http: &Http) -> Result<VerifiedZip> {
+        let disk = http.clone();
+        let metadata = self.clone();
+        if let Some(hit) =
+            tokio::task::spawn_blocking(move || metadata.cached(disk.cache())).await?
+        {
+            return Ok(hit);
+        }
+        let bytes = http.bytes(&self.url, self.size).await?;
+        let disk = http.clone();
+        tokio::task::spawn_blocking(move || self.store_verified(disk.cache(), bytes)).await?
+    }
+}
+
 // There is a single active Bilibili channel. Refresh metadata on each call,
 // but serialize cache misses so concurrent checks share the large download.
 static CURRENT: Mutex<Option<VerifiedIndex>> = Mutex::const_new(None);
@@ -306,9 +365,7 @@ pub async fn official_index(http: &Http) -> Result<Vec<Entry>> {
     if let Some(known) = cache.as_ref().filter(|v| v.matches(&archive)) {
         return Ok(known.files.clone());
     }
-    let bytes = http.bytes(&archive.url, archive.size).await?;
-    let verified =
-        tokio::task::spawn_blocking(move || VerifiedIndex::read(&archive, &bytes)).await??;
+    let verified = archive.acquire(http).await?.index;
     let files = verified.files.clone();
     *cache = Some(verified);
     Ok(files)
@@ -327,20 +384,20 @@ pub async fn stage(
         return Ok(Vec::new());
     };
     ensure!(branch == Branch::Bili, "渠道包与目标分支不符");
-    let bytes = http.bytes(&archive.url, archive.size).await?;
-    progress.advance(bytes.len() as u64);
+    let mut current = CURRENT.lock().await;
+    progress.check()?;
+    let VerifiedZip { bytes, index } = archive.acquire(http).await?;
+    // The progress total includes cached and transferred bytes exactly once.
+    progress.advance(index.size);
     let stage = stage.to_owned();
     let progress = progress.clone();
-    let verified = tokio::task::spawn_blocking(move || -> Result<VerifiedIndex> {
+    let files = tokio::task::spawn_blocking(move || {
         progress.check()?;
-        let verified = VerifiedIndex::read(&archive, &bytes)?;
-        let files = unpack(&bytes, branch, &stage, &progress)?;
-        ensure!(files == verified.files, "暂存 SDK 与官方清单不一致");
-        Ok(verified)
+        unpack(&bytes, branch, &stage, &progress)
     })
     .await??;
-    let files = verified.files.clone();
-    *CURRENT.lock().await = Some(verified);
+    ensure!(files == index.files, "暂存 SDK 与官方清单不一致");
+    *current = Some(index);
     Ok(files)
 }
 
@@ -513,6 +570,72 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn disk_hit_stages_without_network_and_counts_progress() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        let dir = tempfile::tempdir()?;
+        let cache_dir = dir.path().join("cache");
+        let text = row(DLL);
+        let bytes = archive(&[(INDEX, text.as_bytes()), (DLL, b"abc")]);
+        let mut meta = description(&bytes);
+        let expected = meta
+            .store_verified(&Cache::new(cache_dir.clone()), bytes)?
+            .index;
+        // A fresh handle has no in-process file state. The URL cannot be
+        // downloaded by Http, so a successful stage proves disk reuse.
+        meta.url = "https://example.invalid/sdk.zip".into();
+        let http = Http::new()?.with_cache(Cache::new(cache_dir));
+        let package = Package {
+            download_size: meta.size,
+            archive: Some(meta),
+            ..Package::default()
+        };
+        assert_eq!(package.cached_bytes(http.cache()), expected.size);
+        assert_eq!(Package::default().cached_bytes(http.cache()), 0);
+        let done = Arc::new(AtomicU64::new(0));
+        let output = done.clone();
+        let progress = Progress::new(move |event| {
+            let value = serde_json::to_value(event).unwrap();
+            output.store(value["done"].as_u64().unwrap(), Ordering::Relaxed);
+        });
+        progress.begin("sdk", "", expected.size, "bytes");
+        let dest = tempfile::tempdir()?;
+        let result = stage(&http, Branch::Bili, &package, dest.path(), &progress).await?;
+        assert_eq!(result, expected.files);
+        assert_eq!(done.load(Ordering::Relaxed), expected.size);
+        assert_eq!(fs::read(dest.path().join(DLL))?, b"abc");
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_zip_is_a_miss_and_invalid_index_is_never_stored() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Cache::new(dir.path().to_owned());
+        let text = row(DLL);
+        let valid = archive(&[(INDEX, text.as_bytes()), (DLL, b"abc")]);
+        let meta = description(&valid);
+        let package = Package {
+            archive: Some(meta.clone()),
+            ..Package::default()
+        };
+        let key = Key::sdk(&meta.md5, meta.size);
+        let mut bad = valid.clone();
+        bad[0] ^= 1;
+        cache.store(&key, &bad);
+        assert_eq!(package.cached_bytes(&cache), 0);
+        assert!(cache.read(&key).is_none());
+        meta.store_verified(&cache, valid)?;
+        assert_eq!(package.cached_bytes(&cache), meta.size);
+        let no_index = archive(&[(DLL, b"abc")]);
+        let other = description(&no_index);
+        assert!(other.store_verified(&cache, no_index).is_err());
+        assert!(cache.read(&Key::sdk(&other.md5, other.size)).is_none());
+        Ok(())
+    }
+
     #[test]
     fn official_index_requires_verified_content_and_ignores_url_rotation() -> Result<()> {
         let text = row(DLL);
@@ -593,7 +716,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "downloads the official Bilibili SDK into a temporary directory"]
     async fn live_channel_packages() -> Result<()> {
-        let http = Http::new()?;
+        let cache = tempfile::tempdir()?;
+        let http = Http::new()?.with_cache(Cache::new(cache.path().to_owned()));
         for branch in [Branch::Cn, Branch::Bili, Branch::Os] {
             let dir = tempfile::tempdir()?;
             let package = fetch(&http, branch).await?;
@@ -601,6 +725,7 @@ mod tests {
             assert_eq!(files.is_empty(), branch != Branch::Bili);
             if branch == Branch::Bili {
                 let meta = package.archive.as_ref().unwrap();
+                assert_eq!(package.cached_bytes(http.cache()), meta.size);
                 assert!(
                     CURRENT
                         .lock()

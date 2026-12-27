@@ -1,10 +1,14 @@
+use crate::cache::Cache;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Url, redirect::Policy};
 use serde_json::Value;
 use std::time::Duration;
 
 #[derive(Clone)]
-pub struct Http(Client);
+pub struct Http {
+    client: Client,
+    cache: Cache,
+}
 
 fn official(url: &Url) -> bool {
     url.scheme() == "https"
@@ -41,11 +45,28 @@ impl Http {
             }))
             .user_agent(concat!("GenshinSwitch/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Self(client))
+        Ok(Self {
+            client,
+            cache: Cache::default(),
+        })
+    }
+
+    pub fn with_cache(mut self, cache: Cache) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    pub fn cache(&self) -> &Cache {
+        &self.cache
     }
 
     async fn get(&self, url: &Url, limit: u64) -> Result<Vec<u8>> {
-        let mut response = self.0.get(url.clone()).send().await?.error_for_status()?;
+        let mut response = self
+            .client
+            .get(url.clone())
+            .send()
+            .await?
+            .error_for_status()?;
         ensure!(
             response.status().is_success(),
             "官方接口返回 {}",

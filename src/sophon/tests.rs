@@ -66,17 +66,129 @@ fn decode(entries: &[Entry], branch: Branch) -> Result<Vec<Asset>> {
 }
 
 fn decode_for(entries: &[Entry], branch: Branch, category: &str) -> Result<Vec<Asset>> {
+    archive::decode(
+        &encode(entries)?,
+        entries.len() as u64,
+        category_marker(branch, category)?,
+        branch,
+    )
+}
+
+fn encode(entries: &[Entry]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for file in entries {
         bytes.push(0x0a);
         file.encode_length_delimited(&mut bytes)?;
     }
-    archive::decode(
-        &bytes,
-        entries.len() as u64,
-        category_marker(branch, category)?,
-        branch,
+    Ok(bytes)
+}
+
+#[tokio::test]
+async fn cached_manifest_is_bound_to_current_metadata_and_bad_data_is_refetched() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let http = Http::new()?.with_cache(Cache::new(temp.path().join("cache")));
+    let plain = encode(&[entry("YuanShen.exe"), entry("YuanShen_Data/data")])?;
+    let raw = compress_to_vec(plain.as_slice(), CompressionLevel::Uncompressed);
+    let spec = ManifestSpec {
+        branch: Branch::Cn,
+        marker: Branch::Cn.exe(),
+        checksum: digest(&plain),
+        packed: raw.len() as u64,
+        size: plain.len() as u64,
+        count: 2,
+    };
+    let cache = http.cache();
+    let bad = vec![0; raw.len()];
+    assert!(
+        spec.clone()
+            .load(&http, async { Ok(bad.clone()) })
+            .await
+            .is_err()
+    );
+    assert!(cache.read(&spec.key()).is_none());
+    cache.store(&spec.key(), &bad);
+    assert_eq!(
+        spec.clone()
+            .load(&http, async { Ok(raw.clone()) })
+            .await?
+            .len(),
+        2
+    );
+    assert_eq!(cache.read(&spec.key()), Some(raw));
+    let offline = async { anyhow::bail!("不应重新下载有效的清单") };
+    assert_eq!(spec.clone().load(&http, offline).await?.len(), 2);
+    let changed = ManifestSpec { count: 3, ..spec };
+    assert!(changed.cached(cache).is_none());
+    assert!(cache.read(&changed.key()).is_none());
+    Ok(())
+}
+
+#[test]
+fn only_validated_plain_chunks_are_persisted() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cache = Cache::new(temp.path().join("cache"));
+    let (part, wire) = part(b"data");
+    let key = Key::chunk(&part.md5, part.size);
+    let mut corrupt = wire.clone();
+    corrupt[0] ^= 1;
+    assert!(part.accept(&cache, &corrupt).is_err());
+    assert!(cache.read(&key).is_none());
+    part.accept(&cache, &wire)?;
+    assert_eq!(cache.read(&key).as_deref(), Some(b"data".as_slice()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn original_chunks_can_be_reassembled_offline_and_credit_wire_progress() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path().join("cache");
+    let cache = Cache::new(folder.clone());
+    let source = temp.path().join("parked");
+    let asset = Asset::try_from(entry("test"))?;
+    let done = Arc::new(AtomicU64::new(0));
+    let reported = done.clone();
+    let progress = Progress::new(move |event| {
+        let event = serde_json::to_value(event).unwrap();
+        reported.store(event["done"].as_u64().unwrap(), Ordering::Relaxed);
+    });
+    let key = Key::chunk(&asset.parts[0].md5, asset.parts[0].size);
+    cache.store(&key, b"bad!");
+    assert_eq!(asset.cached_bytes(&cache, &progress)?, 0);
+    assert!(cache.read(&key).is_none());
+
+    std::fs::write(&source, b"itemX")?;
+    assert!(asset.verify_original(&cache, &source, &progress).is_err());
+    assert_eq!(
+        asset.cached_bytes(&cache, &progress)?,
+        asset.parts[0].packed
+    );
+    std::fs::write(&source, b"item2")?;
+    asset.verify_original(&cache, &source, &progress)?;
+    let http = Http::new()?.with_cache(Cache::new(folder));
+    assert_eq!(
+        asset.cached_bytes(http.cache(), &progress)?,
+        asset.download_size()
+    );
+    let output = temp.path().join("staged");
+    progress.begin("准备资源", "test", asset.download_size(), "bytes");
+    // No URL is configured on the fixture, so any network request fails.
+    assemble(
+        &http,
+        &Manifest::fixture(vec![]),
+        &asset,
+        &output,
+        &progress,
     )
+    .await?;
+    assert_eq!(std::fs::read(output)?, b"item2");
+    assert_eq!(done.load(Ordering::Relaxed), asset.download_size());
+    progress.cancel()?;
+    assert!(asset.cached_bytes(http.cache(), &progress).is_err());
+    Ok(())
 }
 
 #[test]

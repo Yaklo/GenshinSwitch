@@ -62,7 +62,7 @@ pub(super) struct Part {
     pub size: u64,
 }
 
-fn valid_hash(hash: &str) -> bool {
+pub(super) fn valid_hash(hash: &str) -> bool {
     hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -92,7 +92,7 @@ impl TryFrom<Entry> for Asset {
             "无效的文件类型或 MD5"
         );
         let mut end = 0;
-        for part in &entry.parts {
+        for part in &mut entry.parts {
             part.checksum()?;
             ensure!(
                 part.offset == end
@@ -101,6 +101,7 @@ impl TryFrom<Entry> for Asset {
                     && valid_hash(&part.md5),
                 "分片偏移、大小或 MD5 不合法"
             );
+            part.md5.make_ascii_lowercase();
             end += part.size;
         }
         ensure!(entry.size == end, "分片未完整覆盖文件");

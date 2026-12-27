@@ -6,7 +6,11 @@ mod download;
 pub use archive::{Asset, Manifest};
 pub use download::assemble;
 
-use crate::{branch::Branch, net::Http};
+use crate::{
+    branch::Branch,
+    cache::{Cache, Key},
+    net::Http,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -173,6 +177,66 @@ fn category_marker(branch: Branch, language: &str) -> Result<&'static str> {
     })
 }
 
+/// Only the compressed payload is persisted. All expectations, including the
+/// category and installation layout, come from the current official build.
+#[derive(Clone)]
+struct ManifestSpec {
+    branch: Branch,
+    marker: &'static str,
+    checksum: String,
+    packed: u64,
+    size: u64,
+    count: u64,
+}
+
+impl ManifestSpec {
+    fn key(&self) -> Key {
+        Key::manifest(&self.checksum, self.packed)
+    }
+
+    fn decode(&self, raw: &[u8]) -> Result<Vec<Asset>> {
+        ensure!(raw.len() as u64 == self.packed, "官方清单下载不完整");
+        let bytes = archive::unpack(raw, self.size, &self.checksum)?;
+        archive::decode(&bytes, self.count, self.marker, self.branch)
+    }
+
+    fn cached(&self, cache: &Cache) -> Option<Vec<Asset>> {
+        let key = self.key();
+        let raw = cache.read(&key)?;
+        match self.decode(&raw) {
+            Ok(files) => Some(files),
+            Err(_) => {
+                cache.invalidate(&key);
+                None
+            }
+        }
+    }
+
+    async fn load(
+        self,
+        http: &Http,
+        download: impl Future<Output = Result<Vec<u8>>>,
+    ) -> Result<Vec<Asset>> {
+        if http.cache().enabled() {
+            let spec = self.clone();
+            let client = http.clone();
+            if let Some(files) =
+                tokio::task::spawn_blocking(move || spec.cached(client.cache())).await?
+            {
+                return Ok(files);
+            }
+        }
+        let raw = download.await?;
+        let client = http.clone();
+        tokio::task::spawn_blocking(move || {
+            let files = self.decode(&raw)?;
+            client.cache().store(&self.key(), &raw);
+            Ok(files)
+        })
+        .await?
+    }
+}
+
 pub async fn category(
     http: &Http,
     branch: Branch,
@@ -209,15 +273,20 @@ pub async fn category(
         (1..=32 << 20).contains(&packed) && (1..=64 << 20).contains(&size),
         "官方清单大小超限"
     );
-    let checksum = field(meta, "checksum")?.to_owned();
+    let checksum = field(meta, "checksum")?.to_ascii_lowercase();
+    ensure!(archive::valid_hash(&checksum), "官方清单校验值格式错误");
     let count = number(&entry["stats"], "file_count")?;
-    let raw = http.bytes(&source.url(id), packed).await?;
-    ensure!(raw.len() as u64 == packed, "官方清单下载不完整");
-    let files = tokio::task::spawn_blocking(move || {
-        let bytes = archive::unpack(&raw, size, &checksum)?;
-        archive::decode(&bytes, count, marker, branch)
-    })
-    .await?
-    .with_context(|| format!("{} 的 {language} 清单校验失败", branch.id()))?;
+    let spec = ManifestSpec {
+        branch,
+        marker,
+        checksum,
+        packed,
+        size,
+        count,
+    };
+    let files = spec
+        .load(http, http.bytes(&source.url(id), packed))
+        .await
+        .with_context(|| format!("{} 的 {language} 清单校验失败", branch.id()))?;
     Ok(Manifest { files, chunks })
 }
