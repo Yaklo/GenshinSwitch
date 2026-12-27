@@ -33,6 +33,7 @@ pub struct Summary {
     pub cached: u64,
     pub required: u64,
     pub available: u64,
+    pub write_error: Option<String>,
     pub notes: Vec<String>,
 }
 
@@ -120,6 +121,16 @@ pub async fn preview(http: &Http, root: &Path, target: Branch, p: &Progress) -> 
 }
 
 impl Plan {
+    // A missing write right prevents committing, but cache-only operations
+    // and the read-only preview are still useful.
+    pub fn refresh_access(&mut self, p: &Progress) -> Result<()> {
+        p.begin("检查转服权限", "检查工作区与本次文件操作的权限", 0, "none");
+        self.summary.write_error = transaction::check_access(&self.game.path, &self.edits, p)
+            .err()
+            .map(|err| format!("{err:#}"));
+        p.check()
+    }
+
     pub fn payloads(&self) -> impl Iterator<Item = (&Manifest, &Asset)> {
         self.downloads.iter().map(|&(i, j)| {
             let manifest = &self.target[i];
@@ -303,13 +314,14 @@ pub(crate) fn compare(
         move_count: moved.len(),
         remove: retired.len(),
         available: platform::available(root)?,
+        write_error: None,
         required,
         download,
         cached: 0,
         notes,
     };
     p.check()?;
-    Ok(Plan {
+    let mut plan = Plan {
         summary,
         game,
         created: Instant::now(),
@@ -326,7 +338,9 @@ pub(crate) fn compare(
         edits,
         downloads,
         old_sdk,
-    })
+    };
+    plan.refresh_access(p)?;
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -346,6 +360,10 @@ mod tests {
             if target != local.branch {
                 let progress = Progress::default();
                 let plan = preview(&http, root, target, &progress).await?;
+                eprintln!(
+                    "Game write permission check: {:?}",
+                    plan.summary.write_error
+                );
                 // Verify originals that would be replaced or retired, without
                 // creating a transaction or touching the user's game files.
                 for original in plan.originals.values() {

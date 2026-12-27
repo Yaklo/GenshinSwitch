@@ -13,6 +13,16 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(windows)]
+mod access;
+#[cfg(windows)]
+pub use access::check_access;
+
+#[cfg(not(windows))]
+pub fn check_access(_: &Path, _: &[Edit], _: &Progress) -> Result<()> {
+    bail!("仅支持 Windows 目录权限检查")
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Hash {
     pub size: u64,
@@ -293,13 +303,16 @@ pub fn ready(root: &Path) -> Result<()> {
 pub fn write_lock(root: &Path) -> Result<File> {
     let base = root.join(paths::WORK);
     paths::regular(&base)?;
-    fs::create_dir_all(&base)?;
+    fs::create_dir_all(&base)
+        .with_context(|| format!("无法创建切换工作区 {}，请检查目录写入权限", base.display()))?;
+    let lock = paths::safe(&base, "write.lock")?;
     let guard = File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(paths::safe(&base, "write.lock")?)?;
+        .open(&lock)
+        .with_context(|| format!("无法打开游戏目录写入锁 {}", lock.display()))?;
     guard
         .try_lock()
         .context("另一个进程正在操作这份游戏，请稍后再试")?;

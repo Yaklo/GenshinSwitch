@@ -129,6 +129,7 @@ async fn cache_targets(http: &Http, mut plan: Plan, p: &Progress) -> Result<Plan
     } else {
         plan.estimate_cache(client.cache(), p)?;
         plan.summary.available = platform::available(&root)?;
+        plan.refresh_access(p)?;
         plan.summary.token = Uuid::new_v4().to_string();
     }
     p.check()?;
@@ -144,6 +145,8 @@ async fn execute(http: &Http, mut plan: Plan, p: &Progress) -> Result<String> {
     transaction::ready(&root)?;
     p.check()?;
     recheck(&plan)?;
+    p.begin("复查转服权限", "确认游戏目录及待处理文件可写", 0, "none");
+    transaction::check_access(&root, &plan.edits, p)?;
     ensure!(
         platform::available(&root)? >= plan.summary.required,
         "磁盘可用空间不足"
@@ -221,6 +224,11 @@ async fn prepare(
                 md5: entry.md5.clone(),
             },
         });
+    }
+    if !installed.is_empty() {
+        // The channel file list is known only after reading its verified ZIP.
+        let sdk_edits = &plan.edits[plan.edits.len() - installed.len()..];
+        transaction::check_access(root, sdk_edits, p)?;
     }
     p.check()?;
     recheck(plan)?;
@@ -467,6 +475,43 @@ mod tests {
         assert_eq!(fs::read(file)?, b"not a cache");
         assert!(!dir.join(paths::WORK).exists());
         assert_eq!(Install::read(dir)?.branch, Branch::Cn);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn denied_access_blocks_switch_but_preserves_preview_and_predownload() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = example()?;
+        let root = tmp.path();
+        let cache = tempfile::tempdir()?;
+        let http = Http::new()?.with_cache(Cache::new(cache.path().into()));
+        let config = root.join("config.ini");
+        let before = fs::read(&config)?;
+        let make = || make_plan(root, Branch::Os, sdk::Package::default());
+        let allowed = make()?;
+        assert!(allowed.summary.write_error.is_none());
+        let held = fs::File::options().read(true).share_mode(1).open(&config)?;
+        let blocked = make()?;
+        assert!(
+            blocked
+                .summary
+                .write_error
+                .as_deref()
+                .unwrap()
+                .contains("config.ini")
+        );
+        let ready = cache_targets(&http, blocked, &Progress::default()).await?;
+        assert_eq!(ready.summary.download, 0);
+        assert!(ready.summary.write_error.is_some());
+        let result = execute(&http, allowed, &Progress::default())
+            .await
+            .unwrap_err();
+        assert!(result.to_string().contains("config.ini"));
+        assert!(!root.join(paths::WORK).exists());
+        assert_eq!(fs::read(&config)?, before);
+        drop(held);
+        assert!(make()?.summary.write_error.is_none());
         Ok(())
     }
 

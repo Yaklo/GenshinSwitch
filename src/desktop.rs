@@ -54,12 +54,14 @@ impl Desktop {
     fn begin(&self, app: AppHandle) -> Result<Task<'_>> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.is_none(), "已有操作正在进行");
+        let path = self.profile.join("task.lock");
         let lock = File::options()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(self.profile.join("task.lock"))?;
+            .open(&path)
+            .with_context(|| format!("无法访问应用任务锁 {}", path.display()))?;
         lock.try_lock().context("另一个窗口正在操作游戏目录")?;
         let progress = Progress::new(move |event| {
             let _ = app.emit("progress", event);
