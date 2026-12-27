@@ -1,6 +1,7 @@
 import { $, branches, displayPath, invoke, notify, requiresRecovery } from "./common.js";
 import { refreshFeed } from "./feed.js";
 import { requestRecovery, selectTarget, setupTransfer } from "./transfer.js";
+import { setupWindow } from "./window.js";
 
 let current = null;
 let directory = "";
@@ -144,5 +145,6 @@ $("launch").onclick = async () => {
     }
 };
 
+setupWindow();
 setupTransfer(detect);
 detect();

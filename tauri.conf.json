@@ -8,6 +8,9 @@
         "windows": [{
             "create": false,
             "title": "GenshinSwitch · 原神客户端切换",
+            "decorations": false,
+            "resizable": true,
+            "shadow": true,
             "width": 1200, "height": 720,
             "minWidth": 960, "minHeight": 600,
             "center": true
@@ -17,7 +20,16 @@
             "capabilities": [{
                 "identifier": "local-interface",
                 "windows": ["main"],
-                "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+                "permissions": [
+                    "core:event:allow-listen",
+                    "core:event:allow-unlisten",
+                    "core:window:allow-start-dragging",
+                    "core:window:allow-internal-toggle-maximize",
+                    "core:window:allow-is-maximized",
+                    "core:window:allow-minimize",
+                    "core:window:allow-toggle-maximize",
+                    "core:window:allow-close"
+                ]
             }]
         }
     },

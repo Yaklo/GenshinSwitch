@@ -14,9 +14,9 @@ body, h1, h2, p, ul, dd, dl { margin: 0; }
 body {
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
+    justify-content: flex-end;
     min-height: 100vh;
-    padding: clamp(24px, 4.4vh, 48px) var(--margin) clamp(30px, 6vh, 80px);
+    padding: 48px var(--margin) clamp(30px, 6vh, 80px);
     user-select: none;
     background: #1d3047;
 }
@@ -73,30 +73,40 @@ header, main, .brand, nav, .actions, .pathField, .route, .meter {
     align-items: center;
 }
 main, .meter { justify-content: space-between; }
-/* The official artwork includes its own logo and title in the upper left. */
-header { justify-content: end; }
-.brand { text-shadow: 0 2px 10px #1117; }
-.brand::after {
-    content: "";
-    margin: 0 18px;
-    height: 19px;
-    border-right: 1px solid #ffffff63;
+/* The upper left stays clear for the logo in the official artwork. */
+#titlebar {
+    position: fixed;
+    inset: 0 0 auto;
+    height: 46px;
+    justify-content: flex-end;
+    padding-right: 7px;
+    color: #fffffff2;
+    user-select: none;
+    z-index: 2;
 }
-.brand svg { width: 33px; height: 33px; margin-right: 9px; filter: drop-shadow(0 2px 7px #22354477); }
-.brand strong { font-size: 20px; letter-spacing: -.45px; line-height: 1; }
+.brand { text-shadow: 0 1px 6px #07122999; margin-right: 14px; }
+.brand svg { width: 23px; height: 23px; margin-right: 6px; filter: drop-shadow(0 1px 3px #1117); }
+.brand strong { font-size: 15px; letter-spacing: -.3px; line-height: 1; }
 .brand strong span { color: var(--gold); }
-nav { gap: 10px; }
-.round, .ghost {
+.window-controls { display: flex; align-items: center; }
+nav::after {
+    content: "";
+    margin: 0 7px;
+    height: 16px;
+    border-right: 1px solid #ffffff56;
+}
+#titlebar button { width: 44px; height: 36px; border-radius: 7px; }
+#titlebar button svg { width: 18px; height: 18px; filter: drop-shadow(0 1px 3px #081125cc); }
+#titlebar button:hover:enabled { background: #ffffff21; color: white; }
+#titlebar #quit:hover:enabled { background: #d93647; }
+#maximize:not(.maximized) .restore-icon, #maximize.maximized .maximize-icon,
+dialog #titlebar .brand, dialog #titlebar nav { display: none; }
+.ghost {
     background: #10162869;
     border: 1px solid #ffffff52;
     backdrop-filter: blur(18px);
 }
-.round {
-    border-radius: 50%;
-    width: 40px;
-    height: 40px;
-}
-.round:hover:enabled, .ghost:hover:enabled {
+.ghost:hover:enabled {
     border-color: #ffe2b2c9;
     color: var(--gold);
     background-color: #1d2439c9;
@@ -262,11 +272,12 @@ dialog {
     padding: 28px 30px 30px;
     width: 556px;
     box-shadow: 0 20px 75px #05071270;
-    max-height: calc(100vh - 48px);
+    max-height: calc(100vh - 96px);
     overflow-wrap: anywhere;
     user-select: text;
 }
-dialog[open] { animation: reveal .2s both; }
+/* A transform on the dialog would anchor the fixed window controls to it. */
+dialog[open] { animation: fade .18s both; }
 dialog::backdrop { background: #070b19a1; backdrop-filter: blur(10px); }
 .close {
     position: absolute;
@@ -349,7 +360,6 @@ progress:indeterminate::-webkit-progress-value { width: 40% !important; animatio
     animation: fade .18s;
 }
 @keyframes fade { from { opacity: 0; } }
-@keyframes reveal { from { opacity: 0; transform: translateY(8px); } }
 @keyframes spin { to { transform: rotate(1turn); } }
 @keyframes moving { from { transform: translateX(0); } to { transform: translateX(150%); } }
 @media (prefers-reduced-motion: reduce) {

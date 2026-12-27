@@ -33,16 +33,30 @@
         <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h18m-6-6 6 6-6 6"/></symbol>
     </svg>
     <div id="backdrop" aria-hidden="true"></div>
-    <header>
+    <header id="titlebar" data-tauri-drag-region="deep">
         <div class="brand" title="原神客户端切换 · 非官方工具">
             <svg aria-hidden="true"><use href="#compass"/></svg>
             <strong>Genshin<span>Switch</span></strong>
         </div>
-        <nav aria-label="启动器工具">
-            <button id="cover" class="round" title="切换官方封面" aria-label="切换官方封面" disabled><svg><use href="#image"/></svg></button>
-            <button id="refresh" class="round" title="重新检测并刷新资讯" aria-label="重新检测并刷新资讯"><svg><use href="#cycle"/></svg></button>
-            <button id="directory" class="round" title="游戏目录" aria-label="游戏目录"><svg><use href="#folder"/></svg></button>
+        <nav aria-label="启动器工具" data-tauri-drag-region="false">
+            <button id="cover" title="切换官方封面" aria-label="切换官方封面" disabled><svg><use href="#image"/></svg></button>
+            <button id="refresh" title="重新检测并刷新资讯" aria-label="重新检测并刷新资讯"><svg><use href="#cycle"/></svg></button>
+            <button id="directory" title="游戏目录" aria-label="游戏目录"><svg><use href="#folder"/></svg></button>
         </nav>
+        <div class="window-controls" role="group" aria-label="窗口控制" data-tauri-drag-region="false">
+            <button id="minimize" title="最小化" aria-label="最小化">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10h14"/></svg>
+            </button>
+            <button id="maximize" title="最大化" aria-label="最大化">
+                <svg viewBox="0 0 20 20" aria-hidden="true">
+                    <rect class="maximize-icon" x="4" y="4" width="12" height="12" rx="1.5"/>
+                    <path class="restore-icon" d="M7 6V3h10v10h-3M3 7h10v10H3z"/>
+                </svg>
+            </button>
+            <button id="quit" title="关闭窗口" aria-label="关闭窗口">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 4.5l11 11m0-11-11 11"/></svg>
+            </button>
+        </div>
     </header>
     <main>
         <section class="news" aria-label="官方资讯">
