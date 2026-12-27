@@ -1,0 +1,32 @@
+# Rust
+/target/
+/src-tauri/
+/gen/
+**/*.rs.bk
+
+# Local runtime data, logs, secrets
+/.runtime/
+*.log
+.env
+.env.*
+*.pem
+*.key
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Generated installers and temporary downloads
+/dist/
+/artifacts/
+*.msi
+*.exe
+*.pdb
+*.tmp
+*.part
+
+# Node tooling, in case auxiliary scripts are added later
+node_modules/
+npm-debug.log*

@@ -1,0 +1,622 @@
+//! Official channel metadata and the separately distributed Bilibili SDK.
+//! Only the transaction layer may retire files from a live installation.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, Cursor, Read};
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
+use md5::{Digest, Md5};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::Mutex;
+use url::Url;
+use zip::ZipArchive;
+
+use crate::{branch::Branch, net::Http, paths, progress::Progress};
+
+const INDEX: &str = "sdk_pkg_version";
+const ENTRY_LIMIT: usize = 2048;
+const INDEX_LIMIT: u64 = 1024 * 1024;
+const ZIP_LIMIT: u64 = 128 * 1024 * 1024;
+const FILE_LIMIT: u64 = 256 * 1024 * 1024;
+const TOTAL_LIMIT: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Package {
+    pub download_size: u64,
+    /// Conservative space reservation. The API's decompressed_size can be too small.
+    pub unpacked_size: u64,
+    pub deprecated: Vec<String>,
+    archive: Option<Archive>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct Archive {
+    url: String,
+    md5: String,
+    #[serde(deserialize_with = "size")]
+    size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct Entry {
+    #[serde(rename = "remoteName")]
+    pub path: String,
+    #[serde(rename = "fileSize", deserialize_with = "size")]
+    pub size: u64,
+    pub md5: String,
+}
+
+fn size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    use serde::de::Error;
+    match Value::deserialize(d)? {
+        Value::String(s) => s.parse().map_err(D::Error::custom),
+        Value::Number(n) => n
+            .as_u64()
+            .ok_or_else(|| D::Error::custom("SDK 文件大小无效")),
+        _ => Err(D::Error::custom("SDK 文件大小无效")),
+    }
+}
+
+fn digest(text: &str) -> Result<String> {
+    ensure!(
+        text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit()),
+        "SDK 校验值无效"
+    );
+    Ok(text.to_ascii_lowercase())
+}
+
+fn url(branch: Branch, method: &str) -> Result<Url> {
+    let mut url = Url::parse(&format!("{}/{method}", branch.hyp()))?;
+    url.query_pairs_mut()
+        .append_pair("channel", &branch.channel().to_string())
+        .append_pair("game_ids[]", branch.game())
+        .append_pair("launcher_id", branch.launcher())
+        .append_pair("sub_channel", "0");
+    Ok(url)
+}
+
+pub async fn fetch(http: &Http, branch: Branch) -> Result<Package> {
+    let sdk = url(branch, "getGameChannelSDKs")?;
+    let obsolete = url(branch, "getGameDeprecatedFileConfigs")?;
+    let (catalog, deprecated) =
+        tokio::try_join!(http.data(sdk.as_str()), http.data(obsolete.as_str()))?;
+    parse_package(branch, catalog, deprecated)
+}
+
+fn parse_archive(branch: Branch, catalog: &Value) -> Result<Option<Archive>> {
+    let items = catalog["game_channel_sdks"]
+        .as_array()
+        .context("官方渠道包列表缺失")?;
+    if branch == Branch::Bili {
+        ensure!(items.len() == 1, "未找到唯一的哔哩哔哩渠道包");
+        let item = &items[0];
+        ensure!(
+            item["game"]["id"] == branch.game() && item["pkg_version_file_name"] == INDEX,
+            "官方 SDK 游戏标识或版本清单名称不符"
+        );
+        let mut zip: Archive = serde_json::from_value(item["channel_sdk_pkg"].clone())
+            .context("无法读取官方 SDK 信息")?;
+        ensure!(
+            (1..=ZIP_LIMIT).contains(&zip.size),
+            "官方 SDK 包大小超出限制"
+        );
+        let source = Url::parse(&zip.url)?;
+        ensure!(
+            source.scheme() == "https"
+                && source.host_str() == Some("launcher-webstatic.mihoyo.com")
+                && source.username().is_empty()
+                && source.password().is_none()
+                && source.port().is_none(),
+            "渠道包不在官方 SDK CDN 上"
+        );
+        zip.md5 = digest(&zip.md5)?;
+        Ok(Some(zip))
+    } else {
+        ensure!(items.is_empty(), "此分支出现尚未支持的额外 SDK，已停止切换");
+        Ok(None)
+    }
+}
+
+fn parse_package(branch: Branch, catalog: Value, deprecated: Value) -> Result<Package> {
+    let mut package = Package::default();
+    if let Some(archive) = parse_archive(branch, &catalog)? {
+        package.download_size = archive.size;
+        package.unpacked_size = TOTAL_LIMIT;
+        package.archive = Some(archive);
+    }
+
+    let records = deprecated["deprecated_file_configs"]
+        .as_array()
+        .context("官方弃用文件列表缺失")?;
+    let mut seen = BTreeSet::new();
+    for record in records {
+        ensure!(
+            record["game"]["id"] == branch.game(),
+            "弃用列表与目标游戏不符"
+        );
+        for row in record["deprecated_files"]
+            .as_array()
+            .context("弃用列表格式错误")?
+        {
+            let name = paths::relative(row["name"].as_str().context("弃用文件缺少名称")?)?;
+            // A root-level file is especially sensitive. Require a known engine
+            // or legacy driver name even when it was returned by the API.
+            let key = name.to_ascii_lowercase();
+            let legacy = matches!(
+                key.as_str(),
+                "unityplayer.dll" | "mhyprot2.sys" | "mhyprot3.sys"
+            );
+            let component = name.starts_with(&format!("{}/", branch.data()))
+                && (key.ends_with(".dll") || key.ends_with(".exe"));
+            ensure!(legacy || component, "拒绝处理未支持的弃用文件 {name}");
+            if seen.insert(key) {
+                package.deprecated.push(name);
+            }
+        }
+    }
+    Ok(package)
+}
+
+/// Both ZIP names and the *local*, untrusted index must stay within this scope.
+fn plugin(name: &str, branch: Branch) -> Result<String> {
+    let path = paths::relative(name)?;
+    let prefix = format!("{}/Plugins/", branch.data());
+    let suffix = path
+        .strip_prefix(&prefix)
+        .context("SDK 文件超出目标插件目录")?;
+    ensure!(
+        branch == Branch::Bili
+            && (suffix == "PCGameSDK.dll" || suffix.starts_with("BLPlatform64/")),
+        "不是受支持的渠道组件 {path}"
+    );
+    Ok(path)
+}
+
+fn index(bytes: &[u8], branch: Branch) -> Result<Vec<Entry>> {
+    let text = std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}');
+    let mut paths = BTreeSet::new();
+    let mut files = Vec::new();
+    let mut total = bytes.len() as u64;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let mut entry: Entry = serde_json::from_str(line).context("渠道清单格式错误")?;
+        entry.path = plugin(&entry.path, branch)?;
+        entry.md5 = digest(&entry.md5)?;
+        ensure!(
+            paths.insert(entry.path.to_ascii_lowercase()),
+            "渠道清单中出现重复路径 {}",
+            entry.path
+        );
+        ensure!(
+            entry.size <= FILE_LIMIT && files.len() < ENTRY_LIMIT,
+            "渠道清单超限"
+        );
+        total += entry.size;
+        ensure!(total <= TOTAL_LIMIT, "渠道清单总大小超限");
+        files.push(entry);
+    }
+    let dll = format!("{}/Plugins/PCGameSDK.dll", branch.data());
+    ensure!(
+        files.iter().any(|entry| entry.path == dll),
+        "渠道清单未包含 PCGameSDK.dll"
+    );
+    files.push(Entry {
+        path: INDEX.into(),
+        size: bytes.len() as u64,
+        md5: format!("{:x}", Md5::digest(bytes)),
+    });
+    Ok(files)
+}
+
+/// Never infer ownership by recursively scanning the Plugins directory.
+pub fn installed(root: &Path, branch: Branch) -> Result<Vec<Entry>> {
+    let path = paths::safe(root, INDEX)?;
+    if branch != Branch::Bili {
+        ensure!(
+            !path.try_exists()?,
+            "当前分支与本地 sdk_pkg_version 冲突，请先通过官方启动器修复"
+        );
+        return Ok(Vec::new());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .context("缺少哔哩哔哩渠道清单，请先通过官方启动器修复")?
+        .take(INDEX_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= INDEX_LIMIT, "渠道清单文件过大");
+    let files = index(&bytes, branch)?;
+    for entry in &files {
+        let file = File::open(paths::safe(root, &entry.path)?)
+            .with_context(|| format!("无法读取 SDK 文件 {}", entry.path))?;
+        let mut hash = Md5::new();
+        let len = io::copy(&mut file.take(entry.size + 1), &mut hash)?;
+        ensure!(
+            len == entry.size && format!("{:x}", hash.finalize()) == entry.md5,
+            "SDK 文件校验失败 {}",
+            entry.path
+        );
+    }
+    Ok(files)
+}
+
+/// Only an index extracted directly from a verified CDN package enters this
+/// cache. Never populate it from mutable files in a game or staging directory.
+struct VerifiedIndex {
+    md5: String,
+    size: u64,
+    files: Vec<Entry>,
+}
+
+impl VerifiedIndex {
+    fn matches(&self, archive: &Archive) -> bool {
+        self.size == archive.size && self.md5 == archive.md5
+    }
+
+    fn read(archive: &Archive, bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() as u64 == archive.size
+                && format!("{:x}", Md5::digest(bytes)) == archive.md5,
+            "官方渠道包大小或 MD5 校验失败"
+        );
+        let mut zip = ZipArchive::new(Cursor::new(bytes))?;
+        ensure!(zip.len() <= ENTRY_LIMIT, "渠道包文件过多");
+        let mut raw = Vec::new();
+        {
+            let member = zip
+                .by_name(INDEX)
+                .context("官方渠道包缺少 sdk_pkg_version")?;
+            let size = member.size();
+            ensure!(
+                member.is_file() && size <= INDEX_LIMIT,
+                "官方渠道清单类型或大小异常"
+            );
+            member.take(size + 1).read_to_end(&mut raw)?;
+            ensure!(raw.len() as u64 == size, "官方渠道清单长度异常");
+        }
+        let files = index(&raw, Branch::Bili)?;
+        for file in &files {
+            let item = zip
+                .by_name(&file.path)
+                .with_context(|| format!("官方渠道包内缺少 {}", file.path))?;
+            ensure!(
+                item.is_file() && item.size() == file.size,
+                "渠道清单与包内文件不符 {}",
+                file.path
+            );
+        }
+        Ok(Self {
+            md5: archive.md5.clone(),
+            size: archive.size,
+            files,
+        })
+    }
+}
+
+// There is a single active Bilibili channel. Refresh metadata on each call,
+// but serialize cache misses so concurrent checks share the large download.
+static CURRENT: Mutex<Option<VerifiedIndex>> = Mutex::const_new(None);
+
+pub async fn official_index(http: &Http) -> Result<Vec<Entry>> {
+    let url = url(Branch::Bili, "getGameChannelSDKs")?;
+    let catalog = http.data(url.as_str()).await?;
+    let archive = parse_archive(Branch::Bili, &catalog)?.context("缺少哔哩哔哩渠道包")?;
+    let mut cache = CURRENT.lock().await;
+    if let Some(known) = cache.as_ref().filter(|v| v.matches(&archive)) {
+        return Ok(known.files.clone());
+    }
+    let bytes = http.bytes(&archive.url, archive.size).await?;
+    let verified =
+        tokio::task::spawn_blocking(move || VerifiedIndex::read(&archive, &bytes)).await??;
+    let files = verified.files.clone();
+    *cache = Some(verified);
+    Ok(files)
+}
+
+pub async fn stage(
+    http: &Http,
+    branch: Branch,
+    package: &Package,
+    stage: &Path,
+    progress: &Progress,
+) -> Result<Vec<Entry>> {
+    progress.check()?;
+    let Some(archive) = package.archive.clone() else {
+        ensure!(branch != Branch::Bili, "缺少哔哩哔哩渠道包");
+        return Ok(Vec::new());
+    };
+    ensure!(branch == Branch::Bili, "渠道包与目标分支不符");
+    let bytes = http.bytes(&archive.url, archive.size).await?;
+    progress.advance(bytes.len() as u64);
+    let stage = stage.to_owned();
+    let progress = progress.clone();
+    let verified = tokio::task::spawn_blocking(move || -> Result<VerifiedIndex> {
+        progress.check()?;
+        let verified = VerifiedIndex::read(&archive, &bytes)?;
+        let files = unpack(&bytes, branch, &stage, &progress)?;
+        ensure!(files == verified.files, "暂存 SDK 与官方清单不一致");
+        Ok(verified)
+    })
+    .await??;
+    let files = verified.files.clone();
+    *CURRENT.lock().await = Some(verified);
+    Ok(files)
+}
+
+fn unpack(bytes: &[u8], branch: Branch, stage: &Path, progress: &Progress) -> Result<Vec<Entry>> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes))?;
+    ensure!(zip.len() <= ENTRY_LIMIT, "渠道包文件过多");
+    let mut remaining = TOTAL_LIMIT;
+    let mut names = BTreeSet::new();
+    for i in 0..zip.len() {
+        progress.check()?;
+        let member = zip.by_index(i)?;
+        ensure!(!member.is_symlink(), "渠道包不能包含符号链接");
+        if member.is_dir() {
+            // Explicit directory entries are never created. Parents are
+            // derived exclusively from validated file paths below.
+            paths::relative(member.name().trim_end_matches(['/', '\\']))?;
+            continue;
+        }
+        let mode = member.unix_mode().unwrap_or(0) & 0o170000;
+        ensure!(mode == 0 || mode == 0o100000, "渠道包包含特殊文件");
+        let (name, limit) = if member.name() == INDEX {
+            (INDEX.to_string(), INDEX_LIMIT)
+        } else {
+            (plugin(member.name(), branch)?, FILE_LIMIT)
+        };
+        ensure!(
+            names.insert(name.to_ascii_lowercase()),
+            "渠道包存在重复文件 {name}"
+        );
+        let size = member.size();
+        ensure!(size <= remaining.min(limit), "渠道包解压大小超限");
+        remaining -= size;
+        let dest = paths::safe(stage, &name)?;
+        fs::create_dir_all(dest.parent().context("渠道文件路径无效")?)?;
+        let mut out = File::create_new(dest)?;
+        ensure!(
+            io::copy(&mut member.take(size + 1), &mut out)? == size,
+            "渠道文件长度不符 {name}"
+        );
+        out.sync_all()?;
+    }
+    // The index must describe precisely the files in this archive, even if
+    // the staging area already holds unrelated Sophon downloads.
+    ensure!(names.contains(INDEX), "渠道包缺少 sdk_pkg_version");
+    let files = installed(stage, branch)?;
+    ensure!(
+        files.len() == names.len()
+            && files
+                .iter()
+                .all(|f| names.contains(&f.path.to_ascii_lowercase())),
+        "渠道包文件与 sdk_pkg_version 不一致"
+    );
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    const DLL: &str = "YuanShen_Data/Plugins/PCGameSDK.dll";
+    const PLATFORM: &str = "YuanShen_Data/Plugins/BLPlatform64/helper.exe";
+
+    fn row(path: &str) -> String {
+        json!({"remoteName":path, "fileSize":"3", "md5":"900150983CD24FB0D6963F7D28E17F72"})
+            .to_string()
+    }
+
+    fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn resolves_only_expected_official_package() {
+        let list = json!({"game_channel_sdks":[{
+            "game":{"id":Branch::Bili.game()},
+            "pkg_version_file_name":INDEX,
+            "channel_sdk_pkg":{
+                "url":"https://launcher-webstatic.mihoyo.com/launcher-public/test.zip",
+                "size":"100",
+                "md5":"900150983CD24FB0D6963F7D28E17F72"
+            }
+        }]});
+        let empty = json!({"game_channel_sdks":[]});
+        let clean = json!({"deprecated_file_configs":[]});
+        let parse = |data| parse_package(Branch::Bili, data, clean.clone());
+        let package = parse(list.clone()).unwrap();
+        assert_eq!(package.download_size, 100);
+        assert!(parse(empty.clone()).is_err());
+        assert!(
+            parse_package(Branch::Os, empty, clean.clone())
+                .unwrap()
+                .archive
+                .is_none()
+        );
+        assert!(parse_package(Branch::Cn, list.clone(), clean.clone()).is_err());
+        for (field, value) in [
+            (
+                "url",
+                json!("https://launcher-webstatic.mihoyo.com.example.org/file"),
+            ),
+            ("size", json!(0)),
+            ("md5", json!("bad")),
+        ] {
+            let mut broken = list.clone();
+            broken["game_channel_sdks"][0]["channel_sdk_pkg"][field] = value;
+            assert!(parse(broken).is_err());
+        }
+    }
+
+    #[test]
+    fn restricts_deprecation_to_target_game_components() {
+        let parse = |id: &str, name: &str| {
+            parse_package(
+                Branch::Cn,
+                json!({"game_channel_sdks":[]}),
+                json!({"deprecated_file_configs":[{"game":{"id":id},"deprecated_files":[{"name":name}]}]}),
+            )
+        };
+        let cn = Branch::Cn.game();
+        assert_eq!(parse(cn, DLL).unwrap().deprecated, [DLL]);
+        assert!(parse(cn, "mhyprot2.Sys").is_ok());
+        assert!(parse(Branch::Os.game(), DLL).is_err());
+        for name in [
+            "config.ini",
+            "user.dll",
+            "GenshinImpact_Data/Plugins/PCGameSDK.dll",
+            "YuanShen_Data/../user.dll",
+        ] {
+            assert!(parse(cn, name).is_err());
+        }
+    }
+
+    #[test]
+    fn installed_entries_are_limited_to_verified_sdk_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        assert!(installed(root, Branch::Cn)?.is_empty());
+        assert!(installed(root, Branch::Bili).is_err());
+        let index = format!("{}\n{}\n", row(DLL), row(PLATFORM));
+        let bytes = archive(&[(INDEX, index.as_bytes()), (DLL, b"abc"), (PLATFORM, b"abc")]);
+        let files = unpack(&bytes, Branch::Bili, root, &Progress::default())?;
+        let official = VerifiedIndex::read(&description(&bytes), &bytes)?;
+        assert_eq!(files, official.files);
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].md5, "900150983cd24fb0d6963f7d28e17f72");
+        fs::write(
+            root.join("YuanShen_Data/Plugins/BLPlatform64/user.txt"),
+            b"save me",
+        )?;
+        assert_eq!(installed(root, Branch::Bili)?, files);
+        assert!(installed(root, Branch::Cn).is_err());
+        fs::write(root.join(PLATFORM), b"xyz")?;
+        assert!(installed(root, Branch::Bili).is_err());
+        Ok(())
+    }
+
+    fn description(bytes: &[u8]) -> Archive {
+        Archive {
+            url: "https://launcher-webstatic.mihoyo.com/sdk.zip".into(),
+            size: bytes.len() as u64,
+            md5: format!("{:x}", Md5::digest(bytes)),
+        }
+    }
+
+    #[test]
+    fn official_index_requires_verified_content_and_ignores_url_rotation() -> Result<()> {
+        let text = row(DLL);
+        let bytes = archive(&[(INDEX, text.as_bytes()), (DLL, b"abc")]);
+        let mut meta = description(&bytes);
+        let verified = VerifiedIndex::read(&meta, &bytes)?;
+        meta.url.push_str("?revision=1");
+        assert!(verified.matches(&meta));
+        meta.size += 1;
+        assert!(!verified.matches(&meta));
+        assert!(VerifiedIndex::read(&meta, &bytes).is_err());
+        meta.size -= 1;
+        meta.md5 = "0".repeat(32);
+        assert!(!verified.matches(&meta));
+        assert!(VerifiedIndex::read(&meta, &bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn official_index_rejects_missing_or_mismatched_members() {
+        let text = row(DLL);
+        for bytes in [
+            archive(&[(DLL, b"abc")]),
+            archive(&[(INDEX, text.as_bytes())]),
+            archive(&[(INDEX, text.as_bytes()), (DLL, b"abcd")]),
+        ] {
+            assert!(VerifiedIndex::read(&description(&bytes), &bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn untrusted_index_cannot_claim_arbitrary_plugins() {
+        for path in [
+            DLL,
+            INDEX,
+            "YuanShen_Data/Plugins/mod.dll",
+            "YuanShen_Data/Plugins/BLPlatform64/../mod.dll",
+        ] {
+            let text = format!("{}\n{}", row(DLL), row(path));
+            assert!(index(text.as_bytes(), Branch::Bili).is_err());
+        }
+        assert!(index(row(PLATFORM).as_bytes(), Branch::Bili).is_err());
+    }
+
+    #[test]
+    fn rejects_unregistered_missing_corrupt_and_escaping_zip_entries() {
+        let version = row(DLL);
+        let dll = (DLL, b"abc".as_slice());
+        let info = (INDEX, version.as_bytes());
+        for entries in [
+            vec![dll],
+            vec![info],
+            vec![info, (DLL, b"xyz")],
+            vec![info, dll, (PLATFORM, b"abc")],
+            vec![
+                info,
+                dll,
+                (
+                    "YuanShen_Data/Plugins/BLPlatform64/../../../escape.exe",
+                    b"x",
+                ),
+            ],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(
+                unpack(
+                    &archive(&entries),
+                    Branch::Bili,
+                    dir.path(),
+                    &Progress::default()
+                )
+                .is_err()
+            );
+            assert!(!dir.path().join("escape.exe").exists());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "downloads the official Bilibili SDK into a temporary directory"]
+    async fn live_channel_packages() -> Result<()> {
+        let http = Http::new()?;
+        for branch in [Branch::Cn, Branch::Bili, Branch::Os] {
+            let dir = tempfile::tempdir()?;
+            let package = fetch(&http, branch).await?;
+            let files = stage(&http, branch, &package, dir.path(), &Progress::default()).await?;
+            assert_eq!(files.is_empty(), branch != Branch::Bili);
+            if branch == Branch::Bili {
+                let meta = package.archive.as_ref().unwrap();
+                assert!(
+                    CURRENT
+                        .lock()
+                        .await
+                        .as_ref()
+                        .is_some_and(|cached| cached.matches(meta))
+                );
+                assert_eq!(official_index(&http).await?, installed(dir.path(), branch)?);
+            }
+            eprintln!(
+                "{branch:?}: {} bytes, {} SDK files, {} deprecated files",
+                package.download_size,
+                files.len(),
+                package.deprecated.len()
+            );
+        }
+        Ok(())
+    }
+}

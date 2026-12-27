@@ -1,0 +1,3 @@
+[build]
+# Keep the first Windows build from spawning a compiler per logical CPU.
+jobs = 3

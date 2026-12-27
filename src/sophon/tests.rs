@@ -1,0 +1,256 @@
+use super::*;
+use archive::{Entry, Part};
+use md5::{Digest, Md5};
+use prost::Message;
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+use serde_json::json;
+use xxhash_rust::xxh64::xxh64;
+
+use crate::progress::Progress;
+
+impl Asset {
+    pub fn fixture(path: &str, bytes: &[u8]) -> Self {
+        Self {
+            path: path.into(),
+            size: bytes.len() as u64,
+            md5: digest(bytes),
+            parts: Vec::new(),
+            fixture: Some(bytes.to_vec()),
+        }
+    }
+}
+
+impl Manifest {
+    pub fn fixture(files: Vec<Asset>) -> Self {
+        Self {
+            files,
+            chunks: Source {
+                prefix: String::new(),
+                suffix: String::new(),
+            },
+        }
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Md5::digest(bytes))
+}
+
+fn part(data: &[u8]) -> (Part, Vec<u8>) {
+    let bytes = compress_to_vec(data, CompressionLevel::Uncompressed);
+    let part = Part {
+        offset: 0,
+        size: data.len() as u64,
+        packed: bytes.len() as u64,
+        name: format!("{:016x}_{}", xxh64(&bytes, 0), digest(data)),
+        md5: digest(data),
+    };
+    (part, bytes)
+}
+
+fn entry(path: &str) -> Entry {
+    let (first, _) = part(b"item");
+    let (mut last, _) = part(b"2");
+    last.offset = first.size;
+    Entry {
+        path: path.into(),
+        kind: 0,
+        md5: digest(b"item2").to_ascii_uppercase(),
+        parts: vec![first, last],
+        size: 5,
+    }
+}
+
+fn decode(entries: &[Entry], branch: Branch) -> Result<Vec<Asset>> {
+    decode_for(entries, branch, "game")
+}
+
+fn decode_for(entries: &[Entry], branch: Branch, category: &str) -> Result<Vec<Asset>> {
+    let mut bytes = Vec::new();
+    for file in entries {
+        bytes.push(0x0a);
+        file.encode_length_delimited(&mut bytes)?;
+    }
+    archive::decode(
+        &bytes,
+        entries.len() as u64,
+        category_marker(branch, category)?,
+        branch,
+    )
+}
+
+#[test]
+fn voice_category_needs_the_matching_marker_and_data_folder() {
+    let files = [
+        entry("Audio_English(US)_pkg_version"),
+        entry("GenshinImpact_Data/StreamingAssets/AudioAssets/English(US)/1001.pck"),
+    ];
+    assert!(decode_for(&files, Branch::Os, "en-us").is_ok());
+    assert!(decode_for(&files, Branch::Cn, "en-us").is_err());
+    assert!(decode_for(&files, Branch::Os, "zh-cn").is_err());
+    let mixed = [
+        files[0].clone(),
+        entry("GenshinImpact_Data/Plugins/other.dll"),
+    ];
+    assert!(decode_for(&mixed, Branch::Os, "en-us").is_err());
+}
+
+#[test]
+fn release_is_bound_to_game_id_main_and_version() {
+    let data = json!({"game_branches":[
+        {"game":{"id":"other"}},
+        {"game":{"id":Branch::Os.game()},
+         "main":{"branch":"main", "tag":"1.2.0", "package_id":"x+y", "password":"abc/b"},
+         "pre_download":{"tag":"1.3.0"}}
+    ]});
+    let r = parse_release(&data, Branch::Os).unwrap();
+    assert_eq!(r.version, "1.2.0");
+    assert_eq!(r.preload.as_deref(), Some("1.3.0"));
+    assert!(r.build.as_str().starts_with(Branch::Os.sophon()));
+    assert!(
+        r.build
+            .as_str()
+            .contains("package_id=x%2By&password=abc%2Fb&tag=1.2.0")
+    );
+    assert!(parse_release(&data, Branch::Cn).is_err());
+    for stale in ["1.2.0", "1.1.9", "", "internal"] {
+        let mut changed = data.clone();
+        changed["game_branches"][1]["pre_download"]["tag"] = json!(stale);
+        assert!(
+            parse_release(&changed, Branch::Os)
+                .unwrap()
+                .preload
+                .is_none()
+        );
+    }
+    let duplicate = &data["game_branches"][1];
+    let bad = json!({"game_branches":[duplicate, duplicate]});
+    assert!(parse_release(&bad, Branch::Os).is_err());
+}
+
+#[test]
+fn public_downloads_only() {
+    let mut source = json!({
+        "url_prefix":"https://autopatchcn.yuanshen.com/files/",
+        "url_suffix":"?key=value", "compression":"1", "encryption":0
+    });
+    assert_eq!(
+        Source::parse(&source).unwrap().url("asset"),
+        "https://autopatchcn.yuanshen.com/files/asset?key=value"
+    );
+    source["password"] = json!("encrypted");
+    assert!(Source::parse(&source).is_err());
+    source["password"] = json!("");
+    source["url_prefix"] = json!("http://autopatchcn.yuanshen.com/files/");
+    assert!(Source::parse(&source).is_err());
+}
+
+#[test]
+fn checks_file_identity_offsets_paths_and_collisions() {
+    let exe = entry("YuanShen.exe");
+    let data = entry("YuanShen_Data/a");
+    let good = [exe.clone(), data.clone()];
+    let parsed = decode(&good, Branch::Cn).unwrap();
+    assert_eq!(parsed[1].md5, digest(b"item2"));
+    assert_eq!(
+        parsed[1].download_size(),
+        data.parts.iter().map(|p| p.packed).sum::<u64>()
+    );
+    assert!(decode(&good, Branch::Os).is_err());
+    assert!(decode(std::slice::from_ref(&data), Branch::Cn).is_err());
+    for path in [
+        "YuanShen_Data/A",
+        "../x",
+        "config.ini",
+        "GenshinImpact.exe",
+        "D:/escape",
+    ] {
+        assert!(decode(&[exe.clone(), data.clone(), entry(path)], Branch::Cn).is_err());
+    }
+    for offset in [0, 1, 5, u64::MAX] {
+        let mut bad = good.clone();
+        bad[0].parts[1].offset = offset;
+        assert!(decode(&bad, Branch::Cn).is_err());
+    }
+    let mut bad = good.clone();
+    bad[1].parts[0].name.push_str("/..");
+    assert!(decode(&bad, Branch::Cn).is_err());
+}
+
+#[test]
+fn rejects_damage_before_and_after_decompression() {
+    let (mut spec, mut data) = part(b"important");
+    assert_eq!(download::verify(&spec, &data).unwrap(), b"important");
+    spec.md5 = digest(b"garbage");
+    assert!(download::verify(&spec, &data).is_err());
+    spec.md5 = digest(b"important");
+    spec.size -= 1;
+    assert!(download::verify(&spec, &data).is_err());
+    spec.size += 1;
+    data[4] ^= 1;
+    assert!(download::verify(&spec, &data).is_err());
+    assert!(archive::unpack(&[0x28, 0xb5, 0x2f, 0xfd, 0, 0xff], 1, "").is_err());
+}
+
+#[tokio::test]
+async fn assembled_file_is_exclusive_and_failed_output_is_removed() -> Result<()> {
+    let http = Http::new()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("new");
+    let progress = Progress::default();
+    let manifest = Manifest::fixture(vec![]);
+    let mut asset = Asset::fixture("demo", b"ok");
+    asset.md5 = digest(b"bad");
+    assert!(
+        assemble(&http, &manifest, &asset, &path, &progress)
+            .await
+            .is_err()
+    );
+    assert!(!path.exists());
+    asset.md5 = digest(b"ok");
+    assemble(&http, &manifest, &asset, &path, &progress).await?;
+    assert!(
+        assemble(&http, &manifest, &asset, &path, &progress)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(path)?, b"ok");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requests official game and voice manifests, assembles a small file in a temporary directory"]
+async fn live_sophon() -> Result<()> {
+    let http = Http::new()?;
+    for branch in [Branch::Cn, Branch::Bili, Branch::Os] {
+        let current = release(&http, branch).await?;
+        let game = manifest(&http, branch, &current).await?;
+        let smallest = game
+            .files
+            .iter()
+            .filter(|f| f.size > 0)
+            .min_by_key(|f| f.size)
+            .unwrap();
+        ensure!(smallest.size < 1 << 20, "未找到适合测试的小文件");
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sample");
+        assemble(&http, &game, smallest, &path, &Progress::default()).await?;
+        assert_eq!(digest(&std::fs::read(path)?), smallest.md5);
+        eprintln!(
+            "{branch:?} {} game={} sample={} ({})",
+            current.version,
+            game.files.len(),
+            smallest.path,
+            smallest.size
+        );
+        for language in ["zh-cn", "ja-jp", "ko-kr", "en-us"] {
+            let audio = category(&http, branch, &current, language).await?;
+            eprintln!(
+                "{branch:?} {language}={} sample={}",
+                audio.files.len(),
+                audio.files[0].path
+            );
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,148 @@
+import { $, branches, displayPath, invoke, notify, requiresRecovery } from "./common.js";
+import { refreshFeed } from "./feed.js";
+import { requestRecovery, selectTarget, setupTransfer } from "./transfer.js";
+
+let current = null;
+let directory = "";
+let revision = 0;
+let pending = false;
+const locationDialog = $("location");
+
+function lock(value) {
+    pending = value;
+    for (const id of ["directory", "locate", "launch", "switchGame", "restore", "refresh"]) {
+        $(id).disabled = value;
+    }
+    for (const control of locationDialog.querySelectorAll("input, button")) {
+        control.disabled = value;
+    }
+}
+
+function render(local, error = "") {
+    current = local;
+    $("category").textContent = local ? "当前客户端" : "本地游戏";
+    $("client").textContent = local ? branches[local.branch] : "定位原神客户端";
+    $("version").textContent = local ? "本地 v" + local.version + "　·　正在获取官方版本…" : "选择已安装的游戏文件夹，即可检测并切换分支";
+    $("error").hidden = !error;
+    $("error").textContent = error;
+    $("launch").hidden = $("switchGame").hidden = !local;
+    $("locate").hidden = !!local;
+    $("restore").hidden = !directory || !requiresRecovery(error);
+}
+
+async function release(local) {
+    let hint;
+    try {
+        const { version, preload, verified } = await invoke("release", { path: local.path });
+        hint = verified ? "官方程序校验通过" : "官方 v" + version;
+        if (current === local) $("version").title = "";
+        if (preload && preload !== version) hint += "　·　预下载 v" + preload;
+    } catch (error) {
+        hint = "未能完成官方校验";
+        if (current === local) $("version").title = String(error);
+    }
+    if (current === local) $("version").textContent = "本地 v" + local.version + "　·　" + hint;
+}
+
+async function refresh(local, error) {
+    const request = ++revision;
+    render(local, error);
+    $("refresh").classList.add("loading");
+    $("refresh").disabled = true;
+    await Promise.all([refreshFeed(local?.branch ?? "cn"), local && release(local)]);
+    if (request === revision) {
+        $("refresh").classList.remove("loading");
+        $("refresh").disabled = pending;
+    }
+}
+
+async function detect(path, fromForm = false) {
+    if (pending) return;
+    lock(true);
+    let error = "";
+    let installation = null;
+    try {
+        if (!path) path = await invoke("home");
+        if (path) installation = await invoke("inspect", { path });
+    } catch (reason) {
+        error = String(reason);
+    } finally {
+        lock(false);
+    }
+    if (fromForm) {
+        if (!installation) {
+            $("pathError").hidden = false;
+            $("pathError").textContent = error || "请输入有效目录";
+            $("pathRestore").hidden = !requiresRecovery(error);
+            return;
+        }
+        locationDialog.close();
+    }
+    directory = installation?.path || path || "";
+    refresh(installation, error);
+}
+
+function edit() {
+    $("path").value = displayPath(directory);
+    $("pathError").hidden = true;
+    $("pathRestore").hidden = true;
+    locationDialog.showModal();
+    $("path").focus();
+}
+function formPath() {
+    const input = $("path").value.trim().replace(/^"(.*)"$/, "$1");
+    return input === displayPath(directory) ? directory : input;
+}
+$("path").oninput = () => {
+    $("pathError").hidden = true;
+    $("pathRestore").hidden = true;
+};
+locationDialog.querySelector(".close").onclick = () => locationDialog.close();
+locationDialog.oncancel = event => {
+    if (pending) event.preventDefault();
+};
+$("browse").onclick = async () => {
+    lock(true);
+    try {
+        const path = await invoke("pick");
+        if (path) {
+            $("path").value = displayPath(path);
+            $("path").oninput();
+        }
+    } catch (error) {
+        $("pathError").hidden = false;
+        $("pathError").textContent = error;
+    } finally {
+        lock(false);
+    }
+};
+$("pathForm").onsubmit = event => {
+    event.preventDefault();
+    const path = formPath();
+    if (path) detect(path, true);
+    else $("path").focus();
+};
+$("pathRestore").onclick = () => {
+    locationDialog.close();
+    requestRecovery(formPath());
+};
+$("directory").onclick = edit;
+$("locate").onclick = edit;
+$("refresh").onclick = () => detect(directory);
+$("switchGame").onclick = () => selectTarget(current);
+$("restore").onclick = () => requestRecovery(directory);
+$("launch").onclick = async () => {
+    lock(true);
+    try {
+        notify("正在核对官方客户端…");
+        await invoke("launch", { path: current.path });
+        notify("已请求启动游戏");
+    } catch (error) {
+        notify(error);
+    } finally {
+        lock(false);
+    }
+};
+
+setupTransfer(detect);
+detect();

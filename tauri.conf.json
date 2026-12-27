@@ -1,0 +1,25 @@
+{
+    "productName": "GenshinSwitch",
+    "version": "0.2.0",
+    "identifier": "cn.aiklo.genshinswitch.desktop",
+    "build": { "frontendDist": "ui" },
+    "app": {
+        "withGlobalTauri": true,
+        "windows": [{
+            "create": false,
+            "title": "GenshinSwitch · 原神客户端切换",
+            "width": 1200, "height": 720,
+            "minWidth": 960, "minHeight": 600,
+            "center": true
+        }],
+        "security": {
+            "csp": "default-src 'self'; img-src 'self' data: https://*.mihoyo.com https://*.hoyoverse.com https://*.hoyolab.com https://*.yuanshen.com; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; base-uri 'none'; object-src 'none'; frame-src 'none'",
+            "capabilities": [{
+                "identifier": "local-interface",
+                "windows": ["main"],
+                "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+            }]
+        }
+    },
+    "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}

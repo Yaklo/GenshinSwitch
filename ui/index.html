@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>GenshinSwitch</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="app.js" type="module"></script>
+</head>
+<body>
+    <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <symbol id="compass" viewBox="0 0 48 48">
+            <path fill="#ffe1a5" d="M24 0l4.5 17L24 23l-4.5-6zM24 48l-4.5-17 4.5-6 4.5 6zM0 24l17-4.5 6 4.5-6 4.5zM48 24l-17 4.5-6-4.5 6-4.5z"/>
+            <path fill="currentColor" d="M20 10a15 15 0 0 0-10 10l-3 .8A18 18 0 0 1 15 9l-2-2 6 1zm8 28a15 15 0 0 0 10-10l3-.8A18 18 0 0 1 33 39l2 2-6-1zM28 8l1 3a14 14 0 0 1 8 8l3 1A17 17 0 0 0 28 8zM8 28l3 1a14 14 0 0 0 8 8l1 3A17 17 0 0 1 8 28z"/>
+        </symbol>
+        <symbol id="image" viewBox="0 0 24 24">
+            <rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/>
+            <path d="m3.5 17 4-3.5 3.5 2.8 5-6.3 5 5.5"/>
+        </symbol>
+        <symbol id="cycle" viewBox="0 0 24 24">
+            <path d="M20 10a8.25 8.25 0 0 0-14-3.5L4 9m0 5a8.25 8.25 0 0 0 14 3.5L20 15M4 4v5h5m11 11v-5h-5"/>
+        </symbol>
+        <symbol id="folder" viewBox="0 0 24 24">
+            <path d="M2.5 17.5v-11a2 2 0 0 1 2-2H10l2.5 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2Z"/>
+            <path d="M3 11h18"/>
+        </symbol>
+        <symbol id="switch" viewBox="0 0 24 24"><path d="M3 8h17l-4-4m5 12H4l4 4"/></symbol>
+        <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" d="M6 5a1.1 1.1 0 0 1 1.7-1l12 7a1.2 1.2 0 0 1 0 2l-12 7A1.1 1.1 0 0 1 6 19Z"/></symbol>
+        <symbol id="go" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+        <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18"/></symbol>
+        <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+        <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h18m-6-6 6 6-6 6"/></symbol>
+    </svg>
+    <div id="backdrop" aria-hidden="true"></div>
+    <header>
+        <div class="brand" title="原神客户端切换 · 非官方工具">
+            <svg aria-hidden="true"><use href="#compass"/></svg>
+            <strong>Genshin<span>Switch</span></strong>
+        </div>
+        <nav aria-label="启动器工具">
+            <button id="cover" class="round" title="切换官方封面" aria-label="切换官方封面" disabled><svg><use href="#image"/></svg></button>
+            <button id="refresh" class="round" title="重新检测并刷新资讯" aria-label="重新检测并刷新资讯"><svg><use href="#cycle"/></svg></button>
+            <button id="directory" class="round" title="游戏目录" aria-label="游戏目录"><svg><use href="#folder"/></svg></button>
+        </nav>
+    </header>
+    <main>
+        <section class="news" aria-label="官方资讯">
+            <div id="slides" hidden>
+                <button id="banner"><span id="missing">正在加载横幅…</span></button>
+                <div id="dots"></div>
+                <button class="slide-arrow" id="prev" aria-label="上一张横幅"><svg><use href="#go"/></svg></button>
+                <button class="slide-arrow" id="next" aria-label="下一张横幅"><svg><use href="#go"/></svg></button>
+            </div>
+            <div class="tabs" role="group" aria-label="资讯分类">
+                <button aria-pressed="true">公告</button>
+                <button aria-pressed="false">活动</button>
+                <button aria-pressed="false">资讯</button>
+            </div>
+            <div id="posts"><p>正在获取官方资讯…</p></div>
+        </section>
+        <section id="game" aria-label="游戏管理">
+            <div id="summary" aria-live="polite">
+                <span id="category">本地游戏</span>
+                <h1 id="client">正在检测客户端</h1>
+                <p id="version"></p>
+                <p id="error" hidden></p>
+            </div>
+            <div class="actions">
+                <button id="switchGame" class="ghost" hidden><svg><use href="#switch"/></svg>切换分支</button>
+                <button id="launch" class="primary" hidden><svg><use href="#play"/></svg>开始游戏</button>
+                <button id="locate" class="primary" hidden><svg><use href="#folder"/></svg>选择游戏目录</button>
+                <button id="restore" class="ghost" hidden><svg><use href="#cycle"/></svg>恢复文件</button>
+            </div>
+        </section>
+    </main>
+    <dialog id="location" aria-labelledby="locationTitle">
+        <button class="close" aria-label="关闭"><svg><use href="#close"/></svg></button>
+        <h2 id="locationTitle">游戏目录</h2>
+        <form id="pathForm">
+            <p>选择包含 <b>YuanShen.exe</b> 或 <b>GenshinImpact.exe</b> 的文件夹。</p>
+            <div class="pathField">
+                <input id="path" placeholder="输入或粘贴游戏目录" aria-label="游戏目录" required autocomplete="off" spellcheck="false">
+                <button id="browse" class="ghost" type="button"><svg><use href="#folder"/></svg>浏览</button>
+            </div>
+            <p id="pathError" class="warning" role="alert" hidden></p>
+            <div class="actions">
+                <button type="button" class="ghost" id="pathRestore" hidden>恢复文件</button>
+                <button type="submit" class="primary">检测并保存</button>
+            </div>
+        </form>
+    </dialog>
+    <dialog id="flow" aria-labelledby="title">
+        <button class="close" aria-label="关闭"><svg><use href="#close"/></svg></button>
+        <h2 id="title" aria-live="polite"></h2>
+        <p id="gamePath"></p>
+        <section id="choose" hidden>
+            <div id="targets" role="group" aria-label="目标客户端"></div>
+            <p>先用官方清单核对本地文件。检测期间不会改写游戏文件。切换仅影响本地客户端，不会迁移账号或角色数据。</p>
+            <div class="actions">
+                <button id="compare" class="primary">检测差异<svg><use href="#arrow"/></svg></button>
+            </div>
+        </section>
+        <section id="review" hidden>
+            <div class="route"><b id="from"></b><svg><use href="#arrow"/></svg><b id="to"></b><span id="tag"></span></div>
+            <dl>
+                <div><dt>预计下载</dt><dd id="download"></dd></div>
+                <div><dt>所需空间</dt><dd id="required"></dd></div>
+                <div><dt>可用空间</dt><dd id="available"></dd></div>
+            </dl>
+            <p id="changes"></p>
+            <ul id="notes"></ul>
+            <p class="warning">确认后会改写游戏文件和渠道配置。请先退出游戏和官方启动器，完成前请勿再次启动。</p>
+            <div class="actions">
+                <button class="ghost" id="back">上一步</button>
+                <button class="primary" id="commit">确认切换</button>
+            </div>
+        </section>
+        <section id="restorePrompt" hidden>
+            <p>检测到未完成的切换。恢复时会按此目录的事务记录处理游戏文件。请先退出游戏和官方启动器。</p>
+            <div class="actions">
+                <button class="ghost dismiss">暂不恢复</button>
+                <button class="primary" id="recover">确认恢复</button>
+            </div>
+        </section>
+        <section id="busy" hidden>
+            <div class="meter"><strong id="stage" aria-live="polite"></strong><span id="counter"></span></div>
+            <progress id="bar" max="1" aria-label="任务进度"></progress>
+            <p id="detail"></p>
+            <div class="actions">
+                <span id="tip"></span>
+                <button id="cancel" class="ghost">取消任务</button>
+            </div>
+        </section>
+        <section id="outcome" hidden>
+            <p id="result"></p>
+            <div class="actions">
+                <button id="retryRestore" class="ghost" hidden>恢复文件</button>
+                <button class="primary dismiss">返回首页</button>
+            </div>
+        </section>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+</body>
+</html>
