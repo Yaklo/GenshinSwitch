@@ -339,6 +339,7 @@ dl { margin: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;
 dt, #counter, #tip { font-size: 13px; color: var(--muted); }
 dd { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
 #download { color: var(--gold); }
+#back { margin-right: auto; }
 #notes { padding-left: 18px; margin-top: 7px; }
 #notes:empty { display: none; }
 @media (max-height: 680px) {

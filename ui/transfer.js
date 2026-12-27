@@ -6,7 +6,7 @@ let path;
 let source;
 let target;
 let plan;
-let running = false;
+let running = null;
 let cancelRequested = false;
 let listener;
 
@@ -69,7 +69,7 @@ export function requestRecovery(directory) {
     panel("restorePrompt", "恢复未完成的操作");
 }
 
-function confirm(data) {
+function confirm(data, predownloaded) {
     plan = data;
     $("from").textContent = branches[plan.source];
     $("to").textContent = branches[plan.target];
@@ -85,9 +85,19 @@ function confirm(data) {
         return item;
     }));
     const lowSpace = plan.available < plan.required;
+    $("predownload").disabled = plan.download === 0;
+    if (predownloaded) {
+        $("predownloadHint").textContent = lowSpace
+            ? "差异文件已缓存。请释放游戏所在磁盘的空间后重新检测。"
+            : "差异文件已缓存。可关闭此窗口，或选择「确认切换」。";
+    } else {
+        $("predownloadHint").textContent = plan.download === 0
+            ? "无需预下载，所需资源已在本地。"
+            : "预下载只将差异文件保存到缓存，不会切换分支。";
+    }
     $("commit").disabled = lowSpace;
     $("commit").textContent = lowSpace ? "可用空间不足" : "确认切换";
-    panel("review", "确认切换计划");
+    panel("review", predownloaded ? "预下载完成，尚未切换分支" : "确认切换计划");
 }
 
 function progress({ stage, detail, done, total, unit, cancelable }) {
@@ -96,7 +106,10 @@ function progress({ stage, detail, done, total, unit, cancelable }) {
     $("detail").textContent = detail;
     $("cancel").disabled = !cancelable || cancelRequested;
     $("cancel").textContent = cancelRequested ? "正在取消…" : "取消任务";
-    $("tip").textContent = cancelRequested ? "等待当前步骤结束" : cancelable ? "任务期间请勿启动游戏" : "此步骤无法取消，请勿关闭程序";
+    const tip = running === "predownload"
+        ? "仅保存到缓存，不会切换分支"
+        : cancelable ? "任务期间请勿启动游戏" : "此步骤无法取消，请勿关闭程序";
+    $("tip").textContent = cancelRequested ? "等待当前步骤结束" : tip;
     if (total > 0) {
         const format = unit === "bytes" ? bytes : value => value.toLocaleString();
         $("bar").value = Math.min(1, done / total);
@@ -123,8 +136,10 @@ $("cancel").onclick = async () => {
 
 async function run(command, args, title, refresh) {
     if (running) return;
-    running = true;
+    const predownload = command === "predownload";
+    running = command;
     cancelRequested = false;
+    $("retryPreview").hidden = $("retryRestore").hidden = true;
     panel("busy", title);
     progress({ stage: "正在准备…", detail: "", cancelable: false });
     try {
@@ -135,27 +150,34 @@ async function run(command, args, title, refresh) {
             throw error;
         });
         const result = await invoke(command, args);
-        if (command === "preview") {
-            confirm(result);
+        if (command === "preview" || predownload) {
+            confirm(result, predownload);
             return;
         }
         $("result").textContent = result;
-        $("retryRestore").hidden = true;
         panel("outcome", command === "apply" ? "切换完成" : "恢复完成");
     } catch (error) {
         const message = String(error);
+        const cancelled = message.includes("取消");
+        if (predownload) {
+            $("result").textContent = (cancelled ? "" : message + "\n") + "未切换分支，已校验并缓存的资源可在下次检测时复用。";
+            $("retryPreview").hidden = false;
+            panel("outcome", cancelled ? "预下载已取消" : "预下载未完成");
+            return;
+        }
         $("result").textContent = message;
         $("retryRestore").hidden = !requiresRecovery(message);
-        panel("outcome", message.includes("取消") ? "任务已取消" : "任务未完成");
+        panel("outcome", cancelled ? "任务已取消" : "任务未完成");
     } finally {
-        running = false;
-        if (command !== "preview") refresh(path);
+        running = null;
+        if (command === "apply" || command === "recover") refresh(path);
     }
 }
 
 export function setupTransfer(refresh) {
     $("back").onclick = choose;
-    $("compare").onclick = () => run("preview", { path, target }, "核对官方清单", refresh);
+    $("compare").onclick = $("retryPreview").onclick = () => run("preview", { path, target }, "核对官方清单", refresh);
+    $("predownload").onclick = () => run("predownload", { token: plan.token }, "预下载" + branches[plan.target] + "差异文件", refresh);
     $("commit").onclick = () => run("apply", { token: plan.token }, "正在切换到" + branches[plan.target], refresh);
     $("recover").onclick = () => run("recover", { path }, "恢复游戏文件", refresh);
     $("retryRestore").onclick = () => requestRecovery(path);

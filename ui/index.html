@@ -136,14 +136,18 @@
             <dl>
                 <div><dt>预计下载</dt><dd id="download"></dd></div>
                 <div><dt>缓存节省</dt><dd id="cached"></dd></div>
-                <div><dt>所需空间</dt><dd id="required"></dd></div>
+                <div><dt>切换所需空间</dt><dd id="required"></dd></div>
                 <div><dt>可用空间</dt><dd id="available"></dd></div>
             </dl>
             <p id="changes"></p>
             <ul id="notes"></ul>
-            <p class="warning">将改写游戏文件和渠道配置。请保持游戏和官方启动器关闭，直至切换完成。</p>
+            <p>
+                <span id="predownloadHint"></span><br>
+                <span class="warning">确认切换会改写游戏文件和渠道配置。切换前请退出游戏和官方启动器。</span>
+            </p>
             <div class="actions">
                 <button class="ghost" id="back">上一步</button>
+                <button class="ghost" id="predownload" aria-describedby="predownloadHint">预下载</button>
                 <button class="primary" id="commit">确认切换</button>
             </div>
         </section>
@@ -166,6 +170,7 @@
         <section id="outcome" hidden>
             <p id="result"></p>
             <div class="actions">
+                <button id="retryPreview" class="ghost" hidden>重新检测差异</button>
                 <button id="retryRestore" class="ghost" hidden>恢复文件</button>
                 <button class="primary dismiss">返回首页</button>
             </div>
