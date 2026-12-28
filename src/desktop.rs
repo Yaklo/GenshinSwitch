@@ -133,13 +133,15 @@ struct Release {
     version: String,
     preload: Option<String>,
     verified: bool,
+    sdk_issue: Option<String>,
 }
 
 async fn check_client(http: &Http, game: &Install) -> Result<Release> {
     let branch = game.branch;
     let current = sophon::release(http, branch).await?;
-    let verified = current.version == game.version;
-    if verified {
+    let mut sdk_issue = None;
+    let compatible = current.version == game.version;
+    if compatible {
         let manifest = sophon::manifest(http, branch, &current).await?;
         let exe = manifest
             .files
@@ -148,22 +150,22 @@ async fn check_client(http: &Http, game: &Install) -> Result<Release> {
             .context("清单缺少客户端程序")?;
         let hash = plan::hash(exe);
         let path = game.path.clone();
-        let local = tokio::task::spawn_blocking(move || -> Result<_> {
+        let official = if branch == Branch::Bili {
+            sdk::official_index(http).await?
+        } else {
+            Vec::new()
+        };
+        sdk_issue = tokio::task::spawn_blocking(move || -> Result<_> {
             hash.verify(&paths::safe(&path, branch.exe())?, None)?;
-            sdk::installed(&path, branch)
+            Ok(sdk::inspect(&path, branch, official)?.issue())
         })
         .await??;
-        if branch == Branch::Bili {
-            ensure!(
-                sdk::official_index(http).await? == local,
-                "本地 B 服渠道组件与官方清单不符"
-            );
-        }
     }
     Ok(Release {
         version: current.version,
         preload: current.preload,
-        verified,
+        verified: compatible && sdk_issue.is_none(),
+        sdk_issue,
     })
 }
 
@@ -191,11 +193,11 @@ async fn launch(app: AppHandle, path: PathBuf, state: State<'_, Desktop>) -> Rep
     let _task = state.begin(app).map_err(message)?;
     platform::idle().map_err(message)?;
     let game = read_game(&path).map_err(message)?;
-    if !check_client(&state.http, &game)
-        .await
-        .map_err(message)?
-        .verified
-    {
+    let status = check_client(&state.http, &game).await.map_err(message)?;
+    if let Some(issue) = status.sdk_issue {
+        return Err(issue);
+    }
+    if !status.verified {
         return Err("游戏版本与官方不符，请先用官方启动器更新".into());
     }
     platform::idle().map_err(message)?;

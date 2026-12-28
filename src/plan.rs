@@ -25,6 +25,7 @@ pub struct Summary {
     pub token: String,
     pub source: Branch,
     pub target: Branch,
+    pub repair: bool,
     pub version: String,
     pub install: usize,
     pub move_count: usize,
@@ -47,7 +48,7 @@ pub struct Plan {
     pub sdk: sdk::Package,
     pub edits: Vec<Edit>,
     pub downloads: Vec<(usize, usize)>,
-    pub old_sdk: Vec<sdk::Entry>,
+    pub(crate) old_sdk: sdk::Snapshot,
 }
 
 pub fn hash(a: &Asset) -> Hash {
@@ -88,34 +89,58 @@ pub async fn preview(http: &Http, root: &Path, target: Branch, p: &Progress) -> 
     let root = paths::root(root)?;
     transaction::ready(&root)?;
     let game = Install::read(&root)?;
-    ensure!(target != game.branch, "当前已是该分支");
+    let repair = target == game.branch;
+    ensure!(!repair || target == Branch::Bili, "当前已是该分支");
     platform::idle()?;
     p.begin(
         "获取官方清单",
-        "核对正式版、渠道包和已安装的语音包",
+        if repair {
+            "核对 B 服版本和官方渠道包"
+        } else {
+            "核对正式版、渠道包和已安装的语音包"
+        },
         0,
         "none",
     );
-    let (source, dest, package) = tokio::try_join!(
-        get_manifests(http, &game, game.branch, p),
-        get_manifests(http, &game, target, p),
-        sdk::fetch(http, target)
-    )?;
+    let (source, dest, package) = if repair {
+        // Only the base manifest is needed to establish the client's identity.
+        let (release, package) =
+            tokio::try_join!(sophon::release(http, target), sdk::fetch(http, target))?;
+        ensure!(
+            release.version == game.version,
+            "本地版本与 B 服正式版本不符，请先更新"
+        );
+        (
+            vec![sophon::manifest(http, target, &release).await?],
+            Vec::new(),
+            package,
+        )
+    } else {
+        tokio::try_join!(
+            get_manifests(http, &game, game.branch, p),
+            get_manifests(http, &game, target, p),
+            sdk::fetch(http, target)
+        )?
+    };
+    p.check()?;
+    let official = if game.branch == Branch::Bili {
+        p.begin("校验 B 服渠道包", "与官方 SDK 清单核对", 0, "none");
+        if repair {
+            sdk::package_index(http, &package).await?
+        } else {
+            sdk::official_index(http).await?
+        }
+    } else {
+        Vec::new()
+    };
     let progress = p.clone();
     let cache = http.cache().clone();
     let plan = tokio::task::spawn_blocking(move || -> Result<Plan> {
-        let mut plan = compare(game, target, source, dest, package, &progress)?;
+        let mut plan = compare(game, target, source, dest, package, official, &progress)?;
         plan.estimate_cache(&cache, &progress)?;
         Ok(plan)
     })
     .await??;
-    if plan.game.branch == Branch::Bili {
-        p.begin("校验 B 服渠道包", "与官方 SDK 清单核对", 0, "none");
-        ensure!(
-            sdk::official_index(http).await? == plan.old_sdk,
-            "本地 B 服 SDK 与官方包不符，请先用官方启动器修复"
-        );
-    }
     p.check()?;
     Ok(plan)
 }
@@ -125,10 +150,12 @@ impl Plan {
     // and the read-only preview are still useful.
     pub fn refresh_access(&mut self, p: &Progress) -> Result<()> {
         p.begin("检查转服权限", "检查工作区与本次文件操作的权限", 0, "none");
-        self.summary.write_error = transaction::check_access(&self.game.path, &self.edits, p)
-            .err()
-            .map(|err| format!("{err:#}"));
+        self.summary.write_error = self.check_access(p).err().map(|err| format!("{err:#}"));
         p.check()
+    }
+
+    pub fn check_access(&self, p: &Progress) -> Result<()> {
+        transaction::check_access(&self.game.path, &self.edits, !self.summary.repair, p)
     }
 
     pub fn payloads(&self) -> impl Iterator<Item = (&Manifest, &Asset)> {
@@ -169,17 +196,83 @@ fn key(path: &str) -> String {
     path.to_lowercase()
 }
 
+fn repair_plan(
+    game: Install,
+    source: Vec<Manifest>,
+    package: sdk::Package,
+    old_sdk: sdk::Snapshot,
+    p: &Progress,
+) -> Result<Plan> {
+    ensure!(
+        game.branch == Branch::Bili && package.cache_key().is_some(),
+        "仅支持修复 B 服渠道组件"
+    );
+    ensure!(
+        !old_sdk.missing.is_empty(),
+        "B 服渠道文件完整，无需修复，请刷新首页"
+    );
+    let edits: Vec<_> = old_sdk
+        .missing
+        .iter()
+        .map(|entry| Edit::Put {
+            path: entry.path.clone(),
+            replace: false,
+            hash: Hash {
+                size: entry.size,
+                md5: entry.md5.clone(),
+            },
+        })
+        .collect();
+    let summary = Summary {
+        token: Uuid::new_v4().to_string(),
+        source: game.branch,
+        target: game.branch,
+        repair: true,
+        version: game.version.clone(),
+        install: edits.len(),
+        move_count: 0,
+        remove: 0,
+        available: platform::available(&game.path)?,
+        write_error: None,
+        required: 64 * 1024 * 1024 + old_sdk.missing.iter().map(|f| f.size).sum::<u64>(),
+        download: package.download_size,
+        cached: 0,
+        notes: vec![
+            format!(
+                "将从官方渠道包补齐 {} 个缺失文件，包括 {}。",
+                edits.len(),
+                edits[0].path()
+            ),
+            "保留现有文件和 config.ini，不切换分支。".into(),
+        ],
+    };
+    let mut plan = Plan {
+        summary,
+        game,
+        created: Instant::now(),
+        originals: HashMap::new(),
+        target: source,
+        sdk: package,
+        edits,
+        downloads: Vec::new(),
+        old_sdk,
+    };
+    plan.refresh_access(p)?;
+    Ok(plan)
+}
+
 pub(crate) fn compare(
     game: Install,
     target: Branch,
     source: Vec<Manifest>,
     dest: Vec<Manifest>,
     package: sdk::Package,
+    official: Vec<sdk::Entry>,
     p: &Progress,
 ) -> Result<Plan> {
     let root = &game.path;
     p.check()?;
-    let old_sdk = sdk::installed(root, game.branch)?;
+    let old_sdk = sdk::inspect(root, game.branch, official)?;
     let src: HashMap<_, _> = assets(&source).map(|a| (key(&a.path), a)).collect();
     ensure!(src.len() == assets(&source).count(), "官方清单间有重复资源");
     let exe = src
@@ -189,6 +282,9 @@ pub(crate) fn compare(
     hash(exe)
         .verify(&paths::safe(root, &exe.path)?, Some(p))
         .context("本地程序不匹配，请用官方启动器修复")?;
+    if target == game.branch {
+        return repair_plan(game, source, package, old_sdk, p);
+    }
     p.begin("比较官方清单", "识别转服差异和路径迁移", 0, "none");
 
     let mut edits = vec![];
@@ -258,7 +354,7 @@ pub(crate) fn compare(
     let mut retired = HashSet::new();
     for path in assets(&source)
         .map(|a| &a.path)
-        .chain(old_sdk.iter().map(|f| &f.path))
+        .chain(old_sdk.files.iter().map(|f| &f.path))
         .chain(&package.deprecated)
     {
         p.check()?;
@@ -273,7 +369,7 @@ pub(crate) fn compare(
             if game_file {
                 originals.insert(id.clone());
             }
-            let owned = game_file || old_sdk.iter().any(|f| key(&f.path) == id);
+            let owned = game_file || old_sdk.files.iter().any(|f| key(&f.path) == id);
             retired.insert(id);
             edits.push(if owned {
                 Edit::Retire { path: path.clone() }
@@ -293,6 +389,12 @@ pub(crate) fn compare(
         notes.push("将单独安装官方 B 服 SDK，已缓存的渠道包可复用。".into());
     }
     if game.branch == Branch::Bili {
+        if !old_sdk.missing.is_empty() {
+            notes.push(format!(
+                "B 服有 {} 个渠道文件已缺失，切出时会跳过，无需先修复。",
+                old_sdk.missing.len()
+            ));
+        }
         notes.push("将移除已登记并通过校验的原 B 服渠道组件。".into());
     }
     let quarantine = edits
@@ -309,6 +411,7 @@ pub(crate) fn compare(
         token: Uuid::new_v4().to_string(),
         source: game.branch,
         target,
+        repair: false,
         version: game.version.clone(),
         install: downloads.len(),
         move_count: moved.len(),

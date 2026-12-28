@@ -19,7 +19,7 @@ mod access;
 pub use access::check_access;
 
 #[cfg(not(windows))]
-pub fn check_access(_: &Path, _: &[Edit], _: &Progress) -> Result<()> {
+pub fn check_access(_: &Path, _: &[Edit], _: bool, _: &Progress) -> Result<()> {
     bail!("仅支持 Windows 目录权限检查")
 }
 
@@ -508,8 +508,8 @@ impl Transaction {
             return Err(err);
         }
         p.begin(
-            "提交切换",
-            "正在替换已验证的文件",
+            "提交文件改动",
+            "正在应用已验证的文件",
             edits.len() as u64,
             "files",
         );

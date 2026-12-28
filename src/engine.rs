@@ -1,4 +1,5 @@
 use crate::{
+    branch::Branch,
     cache::Cache,
     install::Install,
     net::Http,
@@ -77,6 +78,12 @@ async fn validate_release(http: &Http, plan: &Plan, p: &Progress) -> Result<()> 
         src.version == plan.game.version && dst.version == plan.game.version && new_sdk == plan.sdk,
         "官方发布信息已变化，请重新检测"
     );
+    if plan.game.branch == Branch::Bili && !plan.summary.repair {
+        ensure!(
+            sdk::official_index(http).await? == plan.old_sdk.files,
+            "B 服渠道包已更新，请重新检测"
+        );
+    }
     p.check()
 }
 
@@ -146,7 +153,7 @@ async fn execute(http: &Http, mut plan: Plan, p: &Progress) -> Result<String> {
     p.check()?;
     recheck(&plan)?;
     p.begin("复查转服权限", "确认游戏目录及待处理文件可写", 0, "none");
-    transaction::check_access(&root, &plan.edits, p)?;
+    plan.check_access(p)?;
     ensure!(
         platform::available(&root)? >= plan.summary.required,
         "磁盘可用空间不足"
@@ -155,7 +162,9 @@ async fn execute(http: &Http, mut plan: Plan, p: &Progress) -> Result<String> {
         .target_cache(http.cache())
         .reserving(plan.summary.required);
     let http = http.clone().with_cache(cache);
-    verify_sources(&plan, http.cache(), p)?;
+    if !plan.summary.repair {
+        verify_sources(&plan, http.cache(), p)?;
+    }
     p.check()?;
     let _guard = transaction::write_lock(&root)?;
     recheck(&plan)?;
@@ -171,14 +180,21 @@ async fn execute(http: &Http, mut plan: Plan, p: &Progress) -> Result<String> {
         }
     };
     let warning = tx.commit(&plan.edits, p, || verify_target(&plan, &tx, &sdk_files, p))?;
-    let mut result = format!(
-        "已切换至{} v{}。已校验 {} 个新增或替换的游戏文件、{} 个目标渠道文件，迁移 {} 个共用文件。",
-        plan.summary.target.name(),
-        plan.game.version,
-        plan.summary.install,
-        sdk_files.len(),
-        plan.summary.move_count
-    );
+    let mut result = if plan.summary.repair {
+        format!(
+            "已补齐 {} 个 B 服渠道文件，全部渠道组件复验通过。游戏分支和配置未变。",
+            plan.edits.len()
+        )
+    } else {
+        format!(
+            "已切换至{} v{}。已校验 {} 个新增或替换的游戏文件、{} 个目标渠道文件，迁移 {} 个共用文件。",
+            plan.summary.target.name(),
+            plan.game.version,
+            plan.summary.install,
+            sdk_files.len(),
+            plan.summary.move_count
+        )
+    };
     if let Some(w) = warning {
         result.push_str(&w);
     }
@@ -192,6 +208,20 @@ async fn prepare(
     p: &Progress,
 ) -> Result<Vec<sdk::Entry>> {
     let root = &plan.game.path;
+    if plan.summary.repair {
+        p.begin(
+            "修复 B 服渠道组件",
+            "只暂存已确认缺失的文件",
+            plan.sdk.download_size,
+            "bytes",
+        );
+        sdk::stage_missing(http, &plan.sdk, &plan.old_sdk, &tx.stage, p).await?;
+        p.check()?;
+        recheck(plan)?;
+        plan.old_sdk.recheck(root, plan.game.branch)?;
+        p.seal()?;
+        return Ok(plan.old_sdk.files.clone());
+    }
     p.begin(
         "准备并校验差异文件",
         "复用本地缓存，下载缺少的分片",
@@ -228,14 +258,11 @@ async fn prepare(
     if !installed.is_empty() {
         // The channel file list is known only after reading its verified ZIP.
         let sdk_edits = &plan.edits[plan.edits.len() - installed.len()..];
-        transaction::check_access(root, sdk_edits, p)?;
+        transaction::check_access(root, sdk_edits, true, p)?;
     }
     p.check()?;
     recheck(plan)?;
-    ensure!(
-        sdk::installed(root, plan.game.branch)? == plan.old_sdk,
-        "本机渠道组件已变化，请重新检测"
-    );
+    plan.old_sdk.recheck(root, plan.game.branch)?;
     let updated = plan.game.for_target(branch);
     tx.config(&plan.game.config, &updated)?;
     plan.edits.push(Edit::Put {
@@ -258,7 +285,11 @@ fn verify_target(
     ensure!(
         installed.branch == plan.summary.target
             && installed.version == plan.summary.version
-            && installed.sub_channel == 0
+            && (if plan.summary.repair {
+                installed == plan.game
+            } else {
+                installed.sub_channel == 0
+            })
             && installed.voices == plan.game.voices,
         "切换后的客户端标识或语音包不符"
     );
@@ -285,6 +316,15 @@ fn verify_target(
         sdk::installed(root, installed.branch)? == expected,
         "渠道组件复验失败"
     );
+    if !plan.summary.repair {
+        for entry in &plan.old_sdk.missing {
+            ensure!(
+                !paths::safe(root, &entry.path)?.try_exists()?,
+                "切换时原渠道组件重新出现 {}",
+                entry.path
+            );
+        }
+    }
     for edit in &plan.edits {
         p.detail(edit.path());
         match edit {
@@ -317,6 +357,7 @@ fn verify_target(
                 .map(plan::hash)
                 .or_else(|| {
                     plan.old_sdk
+                        .files
                         .iter()
                         .find(|f| f.path.eq_ignore_ascii_case(path))
                         .map(|f| Hash {
@@ -339,7 +380,6 @@ fn verify_target(
 mod tests {
     use super::*;
     use crate::{
-        branch::Branch,
         plan::compare,
         sophon::{Asset, Manifest},
     };
@@ -385,8 +425,84 @@ mod tests {
             sample(branch),
             sample(target),
             package,
+            sdk::installed(dir, branch)?,
             &Progress::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn incomplete_bili_can_switch_out_or_repair_without_replacing_files() -> Result<()> {
+        const DLL: &str = "YuanShen_Data/Plugins/PCGameSDK.dll";
+        const HELPER: &str = "YuanShen_Data/Plugins/BLPlatform64/helper.exe";
+        for target in [Branch::Cn, Branch::Bili] {
+            let game = example()?;
+            let root = game.path();
+            let cache = tempfile::tempdir()?;
+            let http = Http::new()?.with_cache(Cache::new(cache.path().into()));
+            let (pkg, official) = sdk::tests::cached_fixture(http.cache())?;
+            let install = make_plan(root, Branch::Bili, pkg.clone())?;
+            execute(&http, install, &Progress::default()).await?;
+            let config = root.join("config.ini");
+            let ini = fs::read_to_string(&config)?.replace("sub_channel = 0", "sub_channel = 1")
+                + "\r\n[General]\r\ngame_version=7.3.0\r\n";
+            fs::write(&config, &ini)?;
+            fs::remove_file(root.join(DLL))?;
+            let other = root.join("YuanShen_Data/Plugins/BLPlatform64/user.txt");
+            fs::write(&other, b"untouched")?;
+            let make = || {
+                compare(
+                    Install::read(root)?,
+                    target,
+                    sample(Branch::Bili),
+                    sample(target),
+                    if target == Branch::Bili {
+                        pkg.clone()
+                    } else {
+                        sdk::Package::default()
+                    },
+                    official.clone(),
+                    &Progress::default(),
+                )
+            };
+            let stale = make()?;
+            assert!(stale.old_sdk.issue().unwrap().contains("PCGameSDK.dll"));
+            assert!(!root.join(DLL).exists());
+            // The launcher may restore the missing file after preview. Even a
+            // valid file invalidates the approved list of additions/removals.
+            fs::write(root.join(DLL), b"abc")?;
+            assert!(execute(&http, stale, &Progress::default()).await.is_err());
+            assert_eq!(fs::read(root.join(DLL))?, b"abc");
+            assert_eq!(fs::read_to_string(&config)?, ini);
+            fs::remove_file(root.join(DLL))?;
+            let mut plan = make()?;
+            if target == Branch::Bili {
+                assert!(plan.summary.repair);
+                assert_eq!(plan.edits.len(), 1);
+                assert!(
+                    matches!(&plan.edits[0], Edit::Put { path, replace:false, .. } if path == DLL)
+                );
+                plan = cache_targets(&http, plan, &Progress::default()).await?;
+                assert!(!root.join(DLL).exists());
+                assert_eq!(plan.summary.download, 0);
+            } else {
+                assert!(!plan.summary.repair);
+                assert!(plan.edits.iter().all(|edit| edit.path() != DLL));
+            }
+            let before = fs::metadata(root.join(HELPER))?.modified()?;
+            execute(&http, plan, &Progress::default()).await?;
+            assert_eq!(Install::read(root)?.branch, target);
+            assert_eq!(fs::read(&other)?, b"untouched");
+            if target == Branch::Bili {
+                assert_eq!(fs::read_to_string(&config)?, ini);
+                assert_eq!(fs::metadata(root.join(HELPER))?.modified()?, before);
+                assert_eq!(sdk::installed(root, target)?, official);
+                assert!(make().is_err());
+            } else {
+                assert!(official.iter().all(|e| !root.join(&e.path).exists()));
+            }
+            assert!(!transaction::pending(root)?);
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -560,6 +676,7 @@ mod tests {
             manifest(Branch::Cn),
             manifest(Branch::Os),
             sdk::Package::default(),
+            Vec::new(),
             &Progress::default(),
         )?;
         assert_eq!(plan.summary.move_count, 1);

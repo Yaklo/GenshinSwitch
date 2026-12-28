@@ -11,7 +11,7 @@ fn main() {
         };
         let result = Install::read(std::path::Path::new(&path)).and_then(|game| {
             transaction::ready(&game.path)?;
-            transaction::check_access(&game.path, &[], &Progress::default())
+            transaction::check_access(&game.path, &[], true, &Progress::default())
         });
         if let Err(err) = result {
             eprintln!("{err:#}");

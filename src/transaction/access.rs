@@ -54,15 +54,23 @@ fn workspace(root: &Path) -> Result<()> {
     } else {
         check_handle(root, FILE_ADD_SUBDIRECTORY.0, "在游戏目录创建切换工作区")?;
     }
-    check_handle(root, FILE_ADD_FILE.0, "写入游戏目录")?;
-    check_handle(&paths::safe(root, "config.ini")?, DELETE.0, "替换游戏配置")
+    Ok(())
 }
 
 /// Only paths in the plan are probed. For a missing destination directory,
 /// Windows can check creation rights on its nearest existing ancestor.
-pub fn check_access(root: &Path, edits: &[Edit], progress: &Progress) -> Result<()> {
+pub fn check_access(
+    root: &Path,
+    edits: &[Edit],
+    replace_config: bool,
+    progress: &Progress,
+) -> Result<()> {
     progress.check()?;
     workspace(root)?;
+    if replace_config {
+        check_handle(root, FILE_ADD_FILE.0, "写入游戏目录")?;
+        check_handle(&paths::safe(root, "config.ini")?, DELETE.0, "替换游戏配置")?;
+    }
     let mut checked = HashSet::new();
     for edit in edits {
         progress.check()?;
@@ -83,6 +91,9 @@ pub fn check_access(root: &Path, edits: &[Edit], progress: &Progress) -> Result<
         if matches!(edit, Edit::Put { .. } | Edit::Move { .. }) {
             let rel = paths::relative(edit.path())?;
             let Some((dir, _)) = rel.rsplit_once('/') else {
+                if !replace_config && checked.insert(String::new()) {
+                    check_handle(root, FILE_ADD_FILE.0, "写入游戏目录")?;
+                }
                 continue;
             };
             if !checked.insert(dir.to_owned()) {
@@ -121,7 +132,7 @@ mod tests {
             replace: false,
             hash: Hash::of(b"x"),
         };
-        check_access(root, &[edit], &Progress::default())?;
+        check_access(root, &[edit], true, &Progress::default())?;
         assert_eq!(fs::read_dir(root)?.count(), 1);
         assert_eq!(fs::read(root.join("config.ini"))?, b"original");
         Ok(())
@@ -138,11 +149,11 @@ mod tests {
         let edits = [Edit::Retire {
             path: "busy.dll".into(),
         }];
-        let err = check_access(root, &edits, &Progress::default()).unwrap_err();
+        let err = check_access(root, &edits, true, &Progress::default()).unwrap_err();
         assert!(err.to_string().contains("busy.dll"));
         assert!(!root.join(paths::WORK).exists());
         drop(held);
-        check_access(root, &edits, &Progress::default())?;
+        check_access(root, &edits, true, &Progress::default())?;
         assert_eq!(fs::read(file)?, b"old");
         Ok(())
     }

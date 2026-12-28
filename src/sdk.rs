@@ -239,7 +239,71 @@ fn index(bytes: &[u8], branch: Branch) -> Result<Vec<Entry>> {
     Ok(files)
 }
 
-/// Never infer ownership by recursively scanning the Plugins directory.
+/// Files come from the current verified channel ZIP, never from a local list
+/// of paths. Missing and foreign files must not be treated alike.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub files: Vec<Entry>,
+    pub missing: Vec<Entry>,
+}
+
+impl Snapshot {
+    pub fn issue(&self) -> Option<String> {
+        let first = self.missing.first()?;
+        let name = first.path.rsplit('/').next().unwrap_or(&first.path);
+        Some(format!(
+            "B 服缺少 {} 个渠道文件（{name}）。请先修复 B 服，或切换到其他分支。",
+            self.missing.len()
+        ))
+    }
+
+    pub fn recheck(&self, root: &Path, branch: Branch) -> Result<()> {
+        ensure!(
+            inspect(root, branch, self.files.clone())? == *self,
+            "本机渠道组件已变化，请重新检测"
+        );
+        Ok(())
+    }
+}
+
+fn verify_entry(path: &Path, entry: &Entry) -> Result<()> {
+    let file = File::open(path).with_context(|| format!("无法读取 SDK 文件 {}", entry.path))?;
+    let mut hash = Md5::new();
+    let len = io::copy(&mut file.take(entry.size + 1), &mut hash)?;
+    ensure!(
+        len == entry.size && format!("{:x}", hash.finalize()) == entry.md5,
+        "SDK 文件校验失败 {}，已停止以免改动未知文件",
+        entry.path
+    );
+    Ok(())
+}
+
+pub(crate) fn inspect(root: &Path, branch: Branch, files: Vec<Entry>) -> Result<Snapshot> {
+    if branch != Branch::Bili {
+        ensure!(files.is_empty(), "非 B 服不应包含渠道包");
+        installed(root, branch)?;
+    } else {
+        ensure!(
+            files.iter().any(|e| e.path == INDEX),
+            "缺少官方 B 服渠道清单"
+        );
+    }
+    let mut missing = Vec::new();
+    for entry in &files {
+        let path = paths::safe(root, &entry.path)?;
+        // Only an absent path is recoverable. Access errors, links, directory
+        // collisions and content mismatches must abort instead of being skipped.
+        if let Some(meta) = paths::regular(&path)? {
+            ensure!(meta.is_file(), "渠道文件路径已被目录占用 {}", entry.path);
+            verify_entry(&path, entry)?;
+        } else {
+            missing.push(entry.clone());
+        }
+    }
+    Ok(Snapshot { files, missing })
+}
+
+/// Strict verification for staging and final verification. No omissions allowed.
 pub fn installed(root: &Path, branch: Branch) -> Result<Vec<Entry>> {
     let path = paths::safe(root, INDEX)?;
     if branch != Branch::Bili {
@@ -257,15 +321,7 @@ pub fn installed(root: &Path, branch: Branch) -> Result<Vec<Entry>> {
     ensure!(bytes.len() as u64 <= INDEX_LIMIT, "渠道清单文件过大");
     let files = index(&bytes, branch)?;
     for entry in &files {
-        let file = File::open(paths::safe(root, &entry.path)?)
-            .with_context(|| format!("无法读取 SDK 文件 {}", entry.path))?;
-        let mut hash = Md5::new();
-        let len = io::copy(&mut file.take(entry.size + 1), &mut hash)?;
-        ensure!(
-            len == entry.size && format!("{:x}", hash.finalize()) == entry.md5,
-            "SDK 文件校验失败 {}",
-            entry.path
-        );
+        verify_entry(&paths::safe(root, &entry.path)?, entry)?;
     }
     Ok(files)
 }
@@ -406,6 +462,15 @@ pub async fn official_index(http: &Http) -> Result<Vec<Entry>> {
     let url = url(Branch::Bili, "getGameChannelSDKs")?;
     let catalog = http.data(url.as_str()).await?;
     let archive = parse_archive(Branch::Bili, &catalog)?.context("缺少哔哩哔哩渠道包")?;
+    archive_index(http, archive).await
+}
+
+pub(crate) async fn package_index(http: &Http, package: &Package) -> Result<Vec<Entry>> {
+    let archive = package.target(Branch::Bili)?.context("缺少 B 服渠道包")?;
+    archive_index(http, archive).await
+}
+
+async fn archive_index(http: &Http, archive: Archive) -> Result<Vec<Entry>> {
     let mut cache = CURRENT.lock().await;
     if let Some(known) = cache.as_ref().filter(|v| v.matches(&archive)) {
         return Ok(known.files.clone());
@@ -468,6 +533,49 @@ pub async fn stage(
     Ok(files)
 }
 
+/// The official SDK is distributed as a single ZIP. For an in-place repair
+/// only extract missing members into the transaction, never into the live game.
+pub(crate) async fn stage_missing(
+    http: &Http,
+    package: &Package,
+    snapshot: &Snapshot,
+    stage: &Path,
+    progress: &Progress,
+) -> Result<()> {
+    progress.check()?;
+    let archive = package.target(Branch::Bili)?.context("缺少 B 服渠道包")?;
+    let verified = archive.acquire(http, Acquisition::BestEffort).await?;
+    ensure!(
+        verified.index.files == snapshot.files,
+        "官方渠道包已变化，请重新检测"
+    );
+    progress.advance(verified.index.size);
+    let mut zip = ZipArchive::new(Cursor::new(verified.bytes))?;
+    for entry in &snapshot.missing {
+        progress.check()?;
+        progress.detail(&entry.path);
+        let member = zip.by_name(&entry.path)?;
+        let mode = member.unix_mode().unwrap_or(0) & 0o170000;
+        ensure!(
+            member.is_file() && !member.is_symlink() && (mode == 0 || mode == 0o100000),
+            "渠道包包含特殊文件 {}",
+            entry.path
+        );
+        let dest = paths::safe(stage, &entry.path)?;
+        fs::create_dir_all(dest.parent().context("渠道文件路径无效")?)?;
+        let mut out = File::create_new(&dest)?;
+        ensure!(
+            io::copy(&mut member.take(entry.size + 1), &mut out)? == entry.size,
+            "渠道文件长度不符 {}",
+            entry.path
+        );
+        out.sync_all()?;
+        drop(out);
+        verify_entry(&dest, entry)?;
+    }
+    Ok(())
+}
+
 fn unpack(bytes: &[u8], branch: Branch, stage: &Path, progress: &Progress) -> Result<Vec<Entry>> {
     let mut zip = ZipArchive::new(Cursor::new(bytes))?;
     ensure!(zip.len() <= ENTRY_LIMIT, "渠道包文件过多");
@@ -521,7 +629,7 @@ fn unpack(bytes: &[u8], branch: Branch, stage: &Path, progress: &Progress) -> Re
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
@@ -639,6 +747,44 @@ mod tests {
             size: bytes.len() as u64,
             md5: format!("{:x}", Md5::digest(bytes)),
         }
+    }
+
+    pub(crate) fn cached_fixture(cache: &Cache) -> Result<(Package, Vec<Entry>)> {
+        let text = format!("{}\n{}\n", row(DLL), row(PLATFORM));
+        let bytes = archive(&[(INDEX, text.as_bytes()), (DLL, b"abc"), (PLATFORM, b"abc")]);
+        let mut meta = description(&bytes);
+        meta.url = "https://example.invalid/fixture.zip".into();
+        let verified =
+            meta.store_verified(cache, bytes, Acquisition::Predownload(Progress::default()))?;
+        Ok((
+            Package {
+                download_size: meta.size,
+                archive: Some(meta),
+                ..Package::default()
+            },
+            verified.index.files,
+        ))
+    }
+
+    #[test]
+    fn only_absence_is_repairable_and_local_index_cannot_add_paths() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let expected = index(row(DLL).as_bytes(), Branch::Bili)?;
+        let check = || inspect(root, Branch::Bili, expected.clone());
+        assert_eq!(check()?.missing.len(), 2);
+        fs::create_dir_all(root.join(DLL))?;
+        assert!(check().is_err());
+        fs::remove_dir(root.join(DLL))?;
+        fs::write(root.join(DLL), b"bad")?;
+        assert!(check().is_err());
+        fs::write(root.join(DLL), b"abc")?;
+        assert_eq!(check()?.missing[0].path, INDEX);
+        fs::write(root.join(INDEX), format!("{}\n{}", row(DLL), row(PLATFORM)))?;
+        assert!(check().is_err());
+        fs::write(root.join(INDEX), row(DLL))?;
+        assert!(check()?.issue().is_none());
+        Ok(())
     }
 
     fn record_progress() -> (Progress, Arc<AtomicU64>) {
