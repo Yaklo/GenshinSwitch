@@ -1,6 +1,6 @@
 import { $, branches, bytes, displayPath, invoke, notify, requiresRecovery } from "./common.js";
 import { refreshFeed } from "./feed.js";
-import { requestRecovery, selectTarget, setupTransfer } from "./transfer.js";
+import { requestRecovery, requestSdkRepair, selectTarget, setupTransfer } from "./transfer.js";
 import { setupWindow } from "./window.js";
 
 let current = null;
@@ -12,7 +12,7 @@ const locationDialog = $("location");
 
 function lock(value) {
     pending = value;
-    for (const id of ["directory", "locate", "launch", "switchGame", "restore", "refresh"]) {
+    for (const id of ["directory", "locate", "launch", "repairSdk", "switchGame", "restore", "refresh"]) {
         $(id).disabled = value;
     }
     for (const control of locationDialog.querySelectorAll("input, button:not(header *)")) {
@@ -28,6 +28,8 @@ function render(local, error = "") {
     $("error").hidden = !error;
     $("error").textContent = error;
     $("launch").hidden = $("switchGame").hidden = !local;
+    $("launch").disabled = local?.branch === "bili";
+    $("repairSdk").hidden = true;
     $("locate").hidden = !!local;
     $("restore").hidden = !directory || !requiresRecovery(error);
 }
@@ -35,15 +37,26 @@ function render(local, error = "") {
 async function release(local) {
     let hint;
     try {
-        const { version, preload, verified } = await invoke("release", { path: local.path });
-        hint = verified ? "官方程序校验通过" : "官方 v" + version;
-        if (current === local) $("version").title = "";
+        const { version, preload, verified, sdk_issue } = await invoke("release", { path: local.path });
+        if (current !== local) return;
+        $("version").title = "";
+        if (local.branch === "bili" && sdk_issue) {
+            $("error").textContent = sdk_issue;
+            $("error").hidden = $("repairSdk").hidden = false;
+            $("launch").hidden = true;
+            hint = "渠道组件不完整";
+        } else {
+            hint = verified ? "官方程序校验通过" : "官方 v" + version;
+        }
         if (preload && preload !== version) hint += "　·　预下载 v" + preload;
     } catch (error) {
         hint = "未能完成官方校验";
         if (current === local) $("version").title = String(error);
     }
-    if (current === local) $("version").textContent = "本地 v" + local.version + "　·　" + hint;
+    if (current === local) {
+        $("version").textContent = "本地 v" + local.version + "　·　" + hint;
+        $("launch").disabled = pending;
+    }
 }
 
 async function refresh(local, error) {
@@ -174,8 +187,10 @@ $("directory").onclick = edit;
 $("locate").onclick = edit;
 $("refresh").onclick = () => detect(directory);
 $("switchGame").onclick = () => selectTarget(current);
+$("repairSdk").onclick = () => requestSdkRepair(current, detect);
 $("restore").onclick = () => requestRecovery(directory);
 $("launch").onclick = async () => {
+    if ($("launch").hidden) return;
     lock(true);
     try {
         notify("正在核对官方客户端…");
@@ -183,6 +198,8 @@ $("launch").onclick = async () => {
         notify("已请求启动游戏");
     } catch (error) {
         notify(error);
+        // The official launcher may have removed SDK files since the last check.
+        if (current.branch === "bili") await release(current);
     } finally {
         lock(false);
     }

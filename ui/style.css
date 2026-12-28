@@ -228,6 +228,7 @@ h1 {
 #version { color: #e7e9f1; font-size: 14px; }
 #error {
     color: #ffdfbf;
+    text-wrap: balance;
     margin-top: 5px;
     font-size: 13px;
     max-height: 64px;

@@ -83,6 +83,7 @@
             <div class="actions">
                 <button id="switchGame" class="ghost" hidden><svg><use href="#switch"/></svg>切换分支</button>
                 <button id="launch" class="primary" hidden><svg><use href="#play"/></svg>开始游戏</button>
+                <button id="repairSdk" class="primary" hidden><svg><use href="#cycle"/></svg>修复 B 服</button>
                 <button id="locate" class="primary" hidden><svg><use href="#folder"/></svg>选择游戏目录</button>
                 <button id="restore" class="ghost" hidden><svg><use href="#cycle"/></svg>恢复文件</button>
             </div>
@@ -136,14 +137,14 @@
             <dl>
                 <div><dt>预计下载</dt><dd id="download"></dd></div>
                 <div><dt>缓存节省</dt><dd id="cached"></dd></div>
-                <div><dt>切换所需空间</dt><dd id="required"></dd></div>
+                <div><dt>所需空间</dt><dd id="required"></dd></div>
                 <div><dt>可用空间</dt><dd id="available"></dd></div>
             </dl>
             <p id="changes"></p>
             <ul id="notes"></ul>
             <p>
                 <span id="predownloadHint"></span><br>
-                <span id="switchWarning" class="warning">确认切换会改写游戏文件和渠道配置。切换前请退出游戏和官方启动器。</span>
+                <span id="switchWarning" class="warning"></span>
                 <span id="writeError" class="warning" role="alert" hidden></span>
             </p>
             <div class="actions">
