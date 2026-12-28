@@ -8,11 +8,14 @@ let directory = "";
 let revision = 0;
 let cacheRevision = 0;
 let pending = false;
+let checkingRelease = false;
 const locationDialog = $("location");
 
 function lock(value) {
     pending = value;
-    for (const id of ["directory", "locate", "launch", "repairSdk", "switchGame", "restore", "refresh"]) {
+    $("launch").disabled = value || checkingRelease;
+    $("refresh").disabled = value || $("refresh").classList.contains("loading");
+    for (const id of ["directory", "locate", "repairSdk", "switchGame", "restore"]) {
         $(id).disabled = value;
     }
     for (const control of locationDialog.querySelectorAll("input, button:not(header *)")) {
@@ -28,35 +31,41 @@ function render(local, error = "") {
     $("error").hidden = !error;
     $("error").textContent = error;
     $("launch").hidden = $("switchGame").hidden = !local;
-    $("launch").disabled = local?.branch === "bili";
+    checkingRelease = Boolean(local);
+    $("launch").disabled = checkingRelease;
     $("repairSdk").hidden = true;
     $("locate").hidden = !!local;
     $("restore").hidden = !directory || !requiresRecovery(error);
 }
 
+function showSdkIssue(issue) {
+    $("error").textContent = issue;
+    $("error").hidden = $("repairSdk").hidden = false;
+    $("launch").hidden = true;
+    $("version").title = "";
+    $("version").textContent = "本地 v" + current.version + "　·　渠道组件不完整";
+}
+
 async function release(local) {
-    let hint;
+    const prefix = "本地 v" + local.version + "　·　";
     try {
         const { version, preload, verified, sdk_issue } = await invoke("release", { path: local.path });
         if (current !== local) return;
-        $("version").title = "";
         if (local.branch === "bili" && sdk_issue) {
-            $("error").textContent = sdk_issue;
-            $("error").hidden = $("repairSdk").hidden = false;
-            $("launch").hidden = true;
-            hint = "渠道组件不完整";
+            showSdkIssue(sdk_issue);
         } else {
-            hint = verified ? "官方程序校验通过" : "官方 v" + version;
+            $("version").title = "";
+            $("version").textContent = prefix + (verified ? "官方程序校验通过" : "官方 v" + version);
         }
-        if (preload && preload !== version) hint += "　·　预下载 v" + preload;
+        if (preload && preload !== version) $("version").textContent += "　·　预下载 v" + preload;
     } catch (error) {
-        hint = "未能完成官方校验";
-        if (current === local) $("version").title = String(error);
+        if (current !== local) return;
+        $("version").textContent = prefix + "未能完成官方校验";
+        $("version").title = String(error);
     }
-    if (current === local) {
-        $("version").textContent = "本地 v" + local.version + "　·　" + hint;
-        $("launch").disabled = pending;
-    }
+    // Launch can use the current check even while news and artwork are loading.
+    checkingRelease = false;
+    $("launch").disabled = pending;
 }
 
 async function refresh(local, error) {
@@ -190,16 +199,19 @@ $("switchGame").onclick = () => selectTarget(current);
 $("repairSdk").onclick = () => requestSdkRepair(current, detect);
 $("restore").onclick = () => requestRecovery(directory);
 $("launch").onclick = async () => {
-    if ($("launch").hidden) return;
+    if ($("launch").hidden || $("launch").disabled) return;
     lock(true);
     try {
-        notify("正在核对官方客户端…");
-        await invoke("launch", { path: current.path });
-        notify("已请求启动游戏");
+        notify("正在检查本地客户端…");
+        const issue = await invoke("launch", { path: current.path });
+        if (issue) {
+            showSdkIssue(issue);
+            notify("请先修复 B 服组件");
+        } else {
+            notify("已请求启动游戏");
+        }
     } catch (error) {
         notify(error);
-        // The official launcher may have removed SDK files since the last check.
-        if (current.branch === "bili") await release(current);
     } finally {
         lock(false);
     }

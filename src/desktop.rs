@@ -1,9 +1,11 @@
+mod client;
+
 use crate::{
     branch::Branch, cache, engine, feed, install::Install, net::Http, paths, plan, platform,
-    progress::Progress, sdk, sophon, transaction,
+    progress::Progress, transaction,
 };
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use client::{ClientChecks, Release};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
@@ -18,6 +20,7 @@ fn message(e: anyhow::Error) -> String {
 
 struct Desktop {
     http: Http,
+    checks: ClientChecks,
     profile: PathBuf,
     active: Mutex<Option<Progress>>,
     preview: Mutex<Option<plan::Plan>>,
@@ -98,6 +101,7 @@ async fn clear_cache(app: AppHandle, state: State<'_, Desktop>) -> Reply<cache::
     let task = state.begin(app).map_err(message)?;
     task.progress.seal().map_err(message)?;
     state.preview.lock().unwrap().take();
+    state.checks.clear();
     let cache = state.http.cache().clone();
     tauri::async_runtime::spawn_blocking(move || cache.clear())
         .await
@@ -128,51 +132,14 @@ async fn inspect(path: PathBuf, state: State<'_, Desktop>) -> Reply<Install> {
     Ok(game)
 }
 
-#[derive(Serialize)]
-struct Release {
-    version: String,
-    preload: Option<String>,
-    verified: bool,
-    sdk_issue: Option<String>,
-}
-
-async fn check_client(http: &Http, game: &Install) -> Result<Release> {
-    let branch = game.branch;
-    let current = sophon::release(http, branch).await?;
-    let mut sdk_issue = None;
-    let compatible = current.version == game.version;
-    if compatible {
-        let manifest = sophon::manifest(http, branch, &current).await?;
-        let exe = manifest
-            .files
-            .iter()
-            .find(|a| a.path.eq_ignore_ascii_case(branch.exe()))
-            .context("清单缺少客户端程序")?;
-        let hash = plan::hash(exe);
-        let path = game.path.clone();
-        let official = if branch == Branch::Bili {
-            sdk::official_index(http).await?
-        } else {
-            Vec::new()
-        };
-        sdk_issue = tokio::task::spawn_blocking(move || -> Result<_> {
-            hash.verify(&paths::safe(&path, branch.exe())?, None)?;
-            Ok(sdk::inspect(&path, branch, official)?.issue())
-        })
-        .await??;
-    }
-    Ok(Release {
-        version: current.version,
-        preload: current.preload,
-        verified: compatible && sdk_issue.is_none(),
-        sdk_issue,
-    })
-}
-
 #[tauri::command]
 async fn release(path: PathBuf, state: State<'_, Desktop>) -> Reply<Release> {
     let game = read_game(&path).map_err(message)?;
-    check_client(&state.http, &game).await.map_err(message)
+    state
+        .checks
+        .refresh(&state.http, &game)
+        .await
+        .map_err(message)
 }
 
 #[tauri::command]
@@ -189,13 +156,17 @@ fn open_link(url: String) -> Reply<()> {
 }
 
 #[tauri::command]
-async fn launch(app: AppHandle, path: PathBuf, state: State<'_, Desktop>) -> Reply<()> {
+async fn launch(app: AppHandle, path: PathBuf, state: State<'_, Desktop>) -> Reply<Option<String>> {
     let _task = state.begin(app).map_err(message)?;
     platform::idle().map_err(message)?;
     let game = read_game(&path).map_err(message)?;
-    let status = check_client(&state.http, &game).await.map_err(message)?;
+    let status = state
+        .checks
+        .for_launch(&state.http, &game)
+        .await
+        .map_err(message)?;
     if let Some(issue) = status.sdk_issue {
-        return Err(issue);
+        return Ok(Some(issue));
     }
     if !status.verified {
         return Err("游戏版本与官方不符，请先用官方启动器更新".into());
@@ -204,7 +175,8 @@ async fn launch(app: AppHandle, path: PathBuf, state: State<'_, Desktop>) -> Rep
     if game != read_game(&path).map_err(message)? {
         return Err("游戏配置有变化，请重新检测".into());
     }
-    start(&game).map_err(message)
+    start(&game).map_err(message)?;
+    Ok(None)
 }
 
 #[cfg(windows)]
@@ -279,6 +251,7 @@ async fn predownload(
 async fn apply(app: AppHandle, state: State<'_, Desktop>, token: String) -> Reply<String> {
     let task = state.begin(app).map_err(message)?;
     let plan = state.take_plan(&token)?;
+    state.checks.clear();
     let http = state.http.clone();
     let progress = task.progress.clone();
     let handle = tokio::runtime::Handle::current();
@@ -295,6 +268,7 @@ async fn apply(app: AppHandle, state: State<'_, Desktop>, token: String) -> Repl
 async fn recover(app: AppHandle, state: State<'_, Desktop>, path: PathBuf) -> Reply<String> {
     let task = state.begin(app).map_err(message)?;
     state.preview.lock().unwrap().take();
+    state.checks.clear();
     task.progress.seal().map_err(message)?;
     let p = task.progress.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -342,6 +316,7 @@ pub fn run() {
             let webview = profile.join("webview");
             app.manage(Desktop {
                 http: Http::new()?.with_cache(cache::Cache::new(profile.join("cache-v1"))),
+                checks: ClientChecks::default(),
                 profile,
                 active: Mutex::default(),
                 preview: Mutex::default(),
