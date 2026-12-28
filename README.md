@@ -98,4 +98,4 @@ $env:GS_PREVIEW_ROOT = 'D:\Games\Genshin Impact Game'
 cargo test --release --locked --lib -- --ignored --nocapture --test-threads=2
 ```
 
-本项目独立开发，与米哈游、HoYoverse、哔哩哔哩无隶属关系。协议与渠道信息参考 FufuLauncher 的分析资料及原项目记录。美术和内容的权利归各自权利人，仓库不含官方游戏文件、原画或渠道包。旧代码保留在独立的 `oldmain` 分支。
+本项目独立开发，与米哈游、HoYoverse、哔哩哔哩无隶属关系。协议与渠道信息参考 FufuLauncher 的分析资料及原项目记录。美术和内容的权利归各自权利人，仓库不含官方游戏文件、原画或渠道包。
