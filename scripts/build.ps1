@@ -3,22 +3,12 @@
 param(
     [switch]$Test,
     [switch]$Offline,
-    [string]$OutputDirectory
+    [string]$OutputDirectory = 'dist'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-# Keep the single-file release separate from the source tree and Cargo's
-# intermediates. Standard users might not be able to write to the OS drive root.
-if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
-    $drive = [IO.Path]::GetPathRoot($root)
-    $base = if ($drive -eq "$env:SystemDrive\" -or $drive.StartsWith('\\')) {
-        $env:USERPROFILE
-    } else {
-        $drive
-    }
-    $OutputDirectory = Join-Path $base 'GenshinSwitch'
-}
-$output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+$output = [IO.Path]::GetFullPath($OutputDirectory, $root)
+$target = [IO.Path]::GetFullPath(($env:CARGO_TARGET_DIR ?? 'target'), $root)
 $destination = Join-Path $output 'GenshinSwitch.exe'
 Push-Location -LiteralPath $root
 try {
@@ -35,14 +25,14 @@ try {
     }
     $options = @('--release', '--locked')
     if ($Offline) { $options += '--offline' }
-    $env:TMP = $env:TEMP = (New-Item -ItemType Directory -Path target\test-tmp -Force).FullName
+    $env:TMP = $env:TEMP = [IO.Directory]::CreateDirectory((Join-Path $target 'test-tmp')).FullName
     if ($Test) {
         cargo test @options --lib
         if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
     }
     cargo build @options
     if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
-    $source = (Get-Item -LiteralPath 'target\release\genshin-switch.exe').FullName
+    $source = (Get-Item -LiteralPath (Join-Path $target 'release\genshin-switch.exe')).FullName
     $expected = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
     $folder = [IO.Directory]::CreateDirectory($output)
     if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -62,6 +52,16 @@ try {
     try {
         if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ne $expected) {
             throw '发布文件与编译产物不一致'
+        }
+        # Never publish a low-integrity executable over a working release.
+        # Correct the output directory once, outside the build process.
+        if ($IsWindows) {
+            $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+            $labels = & $icacls $staged
+            if ($LASTEXITCODE -ne 0) { throw '无法检查发布文件的完整性级别' }
+            if ($labels -match 'Low Mandatory Level|低强制级别|S-1-16-4096\b') {
+                throw "发布文件继承了低完整性标记，请检查目录 $output 的完整性级别，或使用 -OutputDirectory 指定普通目录。"
+            }
         }
         [IO.File]::Move($staged, $destination, $true)
     } finally {
