@@ -307,11 +307,13 @@ dialog .ghost:hover:enabled { background: #ffffff12; }
 }
 .pathField input::placeholder { color: #c1c7d599; }
 #cache { border-top: var(--hairline); margin-top: 24px; padding-top: 15px; }
-.cacheRow { display: flex; align-items: center; gap: 13px; min-height: 32px; }
-#cacheUsage, #cachePath { color: var(--muted); font-size: 13px; }
+.cacheRow { display: flex; align-items: center; gap: 6px; min-height: 32px; flex-wrap: wrap; }
+#cacheUsage, #cachePath, #cacheHint { color: var(--muted); font-size: 13px; }
+#cacheUsage { margin-left: 6px; margin-right: auto; }
 #cachePath { margin-top: 3px; max-height: 48px; overflow: auto; }
-#clearCache { margin-left: auto; padding: 5px 10px; border-radius: 7px; color: var(--gold); }
-#clearCache:hover:enabled { background: #ffffff12; }
+#cacheHint { margin-top: 6px; }
+.cacheRow button { padding: 5px 7px; border-radius: 7px; color: var(--gold); font-size: 13px; }
+.cacheRow button:hover:enabled { background: #ffffff12; }
 #clearPrompt .actions { margin-top: 14px; }
 .warning { color: #ffda9e; }
 #gamePath { font-size: 13px; margin-top: 5px; max-height: 64px; overflow: auto; }

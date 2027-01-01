@@ -108,9 +108,12 @@
             <div class="cacheRow">
                 <b id="cacheTitle">转服缓存</b>
                 <span id="cacheUsage" role="status"></span>
+                <button id="changeCache">更改位置</button>
+                <button id="resetCache" hidden>恢复默认</button>
                 <button id="clearCache" hidden>清空缓存</button>
             </div>
             <p id="cachePath"></p>
+            <p id="cacheHint">使用所选文件夹下的 cache-v1，原位置的文件会保留。</p>
             <p id="cacheError" class="warning" role="alert" hidden></p>
             <div id="clearPrompt" hidden>
                 <p id="clearHint">清空后，切换分支时可能需要重新下载资源。游戏文件和备份不会受到影响。</p>

@@ -32,15 +32,15 @@ mod native {
         core::{HSTRING, Owned, w},
     };
 
-    pub fn pick() -> Result<Option<String>> {
+    pub fn pick(cache: bool) -> Result<Option<String>> {
         std::thread::Builder::new()
             .name("folder-dialog".into())
-            .spawn(pick_on_sta)?
+            .spawn(move || pick_on_sta(cache))?
             .join()
             .map_err(|_| anyhow!("目录选择窗口异常退出"))?
     }
 
-    fn pick_on_sta() -> Result<Option<String>> {
+    fn pick_on_sta(cache: bool) -> Result<Option<String>> {
         struct Apartment;
         impl Drop for Apartment {
             fn drop(&mut self) {
@@ -64,7 +64,11 @@ mod native {
                     | FOS_PATHMUSTEXIST
                     | FOS_DONTADDTORECENT,
             )?;
-            dialog.SetTitle(w!("选择包含 YuanShen.exe 或 GenshinImpact.exe 的游戏目录"))?;
+            dialog.SetTitle(if cache {
+                w!("选择转服缓存位置（使用 cache-v1 子目录）")
+            } else {
+                w!("选择包含 YuanShen.exe 或 GenshinImpact.exe 的游戏目录")
+            })?;
             if let Err(error) = dialog.Show(None) {
                 if error.code() == ERROR_CANCELLED.to_hresult() {
                     return Ok(None);
@@ -194,7 +198,7 @@ mod native {
 }
 
 #[cfg(not(windows))]
-pub fn pick() -> Result<Option<String>> {
+pub fn pick(_: bool) -> Result<Option<String>> {
     anyhow::bail!("仅支持 Windows 游戏目录")
 }
 #[cfg(not(windows))]

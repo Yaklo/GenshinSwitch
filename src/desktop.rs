@@ -1,7 +1,8 @@
 mod client;
+mod storage;
 
 use crate::{
-    branch::Branch, cache, engine, feed, install::Install, net::Http, paths, plan, platform,
+    branch::Branch, engine, feed, install::Install, net::Http, paths, plan, platform,
     progress::Progress, transaction,
 };
 use anyhow::{Context, Result, ensure};
@@ -40,6 +41,11 @@ impl Drop for Task<'_> {
 }
 
 impl Desktop {
+    // Snapshot one directory for the whole operation, even across awaits.
+    fn http(&self) -> Http {
+        self.http.clone().with_cache(storage::load(&self.profile))
+    }
+
     fn take_plan(&self, token: &str) -> Reply<plan::Plan> {
         self.preview
             .lock()
@@ -88,30 +94,55 @@ async fn home(state: State<'_, Desktop>) -> Reply<String> {
 }
 
 #[tauri::command]
-async fn cache_info(state: State<'_, Desktop>) -> Reply<cache::Info> {
-    let cache = state.http.cache().clone();
-    tauri::async_runtime::spawn_blocking(move || cache.info())
+async fn cache_info(state: State<'_, Desktop>) -> Reply<storage::Status> {
+    let profile = state.profile.clone();
+    tauri::async_runtime::spawn_blocking(move || storage::status(&profile, false))
         .await
         .map_err(|e| e.to_string())?
         .map_err(message)
 }
 
 #[tauri::command]
-async fn clear_cache(app: AppHandle, state: State<'_, Desktop>) -> Reply<cache::Info> {
+async fn clear_cache(app: AppHandle, state: State<'_, Desktop>) -> Reply<storage::Status> {
     let task = state.begin(app).map_err(message)?;
     task.progress.seal().map_err(message)?;
     state.preview.lock().unwrap().take();
     state.checks.clear();
-    let cache = state.http.cache().clone();
-    tauri::async_runtime::spawn_blocking(move || cache.clear())
+    let profile = state.profile.clone();
+    tauri::async_runtime::spawn_blocking(move || storage::status(&profile, true))
         .await
         .map_err(|e| e.to_string())?
         .map_err(message)
 }
 
 #[tauri::command]
+async fn change_cache(app: AppHandle, state: State<'_, Desktop>, reset: bool) -> Reply<()> {
+    let folder = if reset {
+        None
+    } else {
+        let Some(path) = tauri::async_runtime::spawn_blocking(|| platform::pick(true))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(message)?
+        else {
+            return Ok(());
+        };
+        Some(PathBuf::from(path))
+    };
+    let task = state.begin(app).map_err(message)?;
+    task.progress.seal().map_err(message)?;
+    let profile = state.profile.clone();
+    tauri::async_runtime::spawn_blocking(move || storage::change(&profile, folder))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(message)?;
+    state.preview.lock().unwrap().take();
+    Ok(())
+}
+
+#[tauri::command]
 async fn pick() -> Reply<Option<String>> {
-    tauri::async_runtime::spawn_blocking(platform::pick)
+    tauri::async_runtime::spawn_blocking(|| platform::pick(false))
         .await
         .map_err(|e| e.to_string())?
         .map_err(message)
@@ -137,7 +168,7 @@ async fn release(path: PathBuf, state: State<'_, Desktop>) -> Reply<Release> {
     let game = read_game(&path).map_err(message)?;
     state
         .checks
-        .refresh(&state.http, &game)
+        .refresh(&state.http(), &game)
         .await
         .map_err(message)
 }
@@ -162,7 +193,7 @@ async fn launch(app: AppHandle, path: PathBuf, state: State<'_, Desktop>) -> Rep
     let game = read_game(&path).map_err(message)?;
     let status = state
         .checks
-        .for_launch(&state.http, &game)
+        .for_launch(&state.http(), &game)
         .await
         .map_err(message)?;
     if let Some(issue) = status.sdk_issue {
@@ -221,7 +252,7 @@ async fn preview(
 ) -> Reply<plan::Summary> {
     let task = state.begin(app).map_err(message)?;
     state.preview.lock().unwrap().take();
-    let plan = plan::preview(&state.http, &path, target, &task.progress)
+    let plan = plan::preview(&state.http(), &path, target, &task.progress)
         .await
         .map_err(message)?;
     Ok(state.save_plan(plan))
@@ -235,7 +266,7 @@ async fn predownload(
 ) -> Reply<plan::Summary> {
     let task = state.begin(app).map_err(message)?;
     let plan = state.take_plan(&token)?;
-    let http = state.http.clone();
+    let http = state.http();
     let progress = task.progress.clone();
     let handle = tokio::runtime::Handle::current();
     let updated = tauri::async_runtime::spawn_blocking(move || {
@@ -252,7 +283,7 @@ async fn apply(app: AppHandle, state: State<'_, Desktop>, token: String) -> Repl
     let task = state.begin(app).map_err(message)?;
     let plan = state.take_plan(&token)?;
     state.checks.clear();
-    let http = state.http.clone();
+    let http = state.http();
     let progress = task.progress.clone();
     let handle = tokio::runtime::Handle::current();
     // Keep long disk passes off the runtime's async workers.
@@ -315,7 +346,7 @@ pub fn run() {
             let profile = profile_dir(app)?;
             let webview = profile.join("webview");
             app.manage(Desktop {
-                http: Http::new()?.with_cache(cache::Cache::new(profile.join("cache-v1"))),
+                http: Http::new()?,
                 checks: ClientChecks::default(),
                 profile,
                 active: Mutex::default(),
@@ -336,6 +367,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             home,
             cache_info,
+            change_cache,
             clear_cache,
             pick,
             inspect,

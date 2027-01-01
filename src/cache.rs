@@ -140,6 +140,12 @@ impl Cache {
         self.directory.is_some()
     }
 
+    pub(crate) fn check_writable(&self) -> Result<()> {
+        let dir = self.directory.as_ref().context("未启用转服缓存")?;
+        let _guard = dir.lock().context("无法写入转服缓存，请检查缓存目录")?;
+        Ok(())
+    }
+
     pub fn protecting(&self, keys: impl Iterator<Item = Key>) -> Self {
         let Some(dir) = &self.directory else {
             return self.clone();

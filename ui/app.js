@@ -120,17 +120,37 @@ async function loadCache(clear = false) {
             ? "已用 " + bytes(info.used) + " / " + bytes(info.limit)
             : "未启用";
         $("clearCache").hidden = !info.enabled || !info.files;
+        $("resetCache").hidden = !info.custom;
     } catch (error) {
         if (request !== cacheRevision) return;
         $("cacheUsage").textContent = clear ? "清空失败" : "无法读取";
         $("cacheError").textContent = String(error);
         $("cacheError").hidden = false;
         $("clearCache").hidden = !clear;
+        $("resetCache").hidden = false;
     } finally {
         if (clear) lock(false);
     }
 }
 
+async function changeCache(reset) {
+    if (pending) return;
+    lock(true);
+    $("clearPrompt").hidden = $("cacheError").hidden = true;
+    try {
+        await invoke("change_cache", { reset });
+        await loadCache();
+    } catch (error) {
+        await loadCache();
+        $("cacheError").textContent = String(error);
+        $("cacheError").hidden = false;
+    } finally {
+        lock(false);
+    }
+}
+
+$("changeCache").onclick = () => changeCache(false);
+$("resetCache").onclick = () => changeCache(true);
 $("clearCache").onclick = () => {
     $("clearCache").hidden = $("cacheError").hidden = true;
     $("clearPrompt").hidden = false;

@@ -1,7 +1,7 @@
 {
     "productName": "GenshinSwitch",
     "version": "0.2.0",
-    "identifier": "cn.aiklo.genshinswitch.desktop",
+    "identifier": "GenshinSwitch",
     "build": { "frontendDist": "ui" },
     "app": {
         "withGlobalTauri": true,
